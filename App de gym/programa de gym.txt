@@ -1,0 +1,151 @@
+import React from 'react';
+import { StyleSheet, Text, View, TouchableOpacity, ScrollView } from 'react-native';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router'; // Si usas Expo Router
+
+export default function HomeScreen() {
+  const router = useRouter();
+
+  return (
+    <ScrollView style={styles.container}>
+      {/* Header */}
+      <View style={styles.header}>
+        <View>
+          <Text style={styles.welcomeText}>¡Hola, Alex!</Text>
+          <Text style={styles.subWelcomeText}>Tu esfuerzo de hoy construye tus resultados.</Text>
+        </View>
+        <TouchableOpacity style={styles.profileIcon}>
+          <Ionicons name="person-outline" size={24} color="#fff" />
+        </TouchableOpacity>
+      </View>
+
+      {/* Estado del Gimnasio */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>Estado del gimnasio</Text>
+        <View style={styles.statusRow}>
+          <View style={styles.statusIndicator}>
+            <View style={styles.greenDot} />
+            <Text style={styles.statusText}>Poco concurrido</Text>
+          </View>
+        </View>
+        
+        <View style={styles.capacityBox}>
+          <View style={styles.circlePercentage}>
+            <Text style={styles.percentageNumber}>35%</Text>
+            <Text style={styles.percentageLabel}>Ocupación actual</Text>
+          </View>
+          <View style={styles.capacityDetails}>
+            <MaterialCommunityIcons name="account-group" size={24} color="#22c55e" />
+            <Text style={styles.capacityText}>Capacidad: 120 personas</Text>
+            <Text style={styles.idealText}>🟢 Ideal para entrenar</Text>
+          </View>
+        </View>
+
+        {/* Botón Mostrar QR */}
+        <TouchableOpacity 
+          style={styles.qrButton}
+          onPress={() => router.push('/qr-access')} // Navega a la pantalla 2
+        >
+          <MaterialCommunityIcons name="qrcode-scan" size={20} color="#000" />
+          <Text style={styles.qrButtonText}>Mostrar mi QR</Text>
+          <Text style={styles.qrSubText}>Acceso al gimnasio</Text>
+        </TouchableOpacity>
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#111827', padding: 20 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 40, marginBottom: 20 },
+  welcomeText: { fontSize: 24, fontWeight: 'bold', color: '#fff' },
+  subWelcomeText: { fontSize: 12, color: '#9ca3af', marginTop: 4 },
+  profileIcon: { backgroundColor: '#1f2937', padding: 10, borderRadius: 50 },
+  card: { backgroundColor: '#1f2937', borderRadius: 16, padding: 16, marginBottom: 20 },
+  cardTitle: { fontSize: 16, fontWeight: '600', color: '#fff', marginBottom: 10 },
+  statusRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 12 },
+  greenDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: '#22c55e', marginRight: 8 },
+  statusText: { color: '#22c55e', fontWeight: '500' },
+  capacityBox: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111827', padding: 12, borderRadius: 12, marginBottom: 16 },
+  circlePercentage: { width: 70, height: 70, borderRadius: 35, borderWidth: 4, borderColor: '#22c55e', justifyContent: 'center', alignItems: 'center', marginRight: 15 },
+  percentageNumber: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
+  percentageLabel: { color: '#9ca3af', fontSize: 8 },
+  capacityDetails: { flex: 1 },
+  capacityText: { color: '#fff', fontSize: 13, marginTop: 4 },
+  idealText: { color: '#22c55e', fontSize: 11, marginTop: 2 },
+  qrButton: { backgroundColor: '#22c55e', borderRadius: 12, padding: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
+  qrButtonText: { color: '#000', fontWeight: 'bold', fontSize: 16, marginLeft: 10 },
+  qrSubText: { color: '#000', fontSize: 12, marginLeft: 5, opacity: 0.7 }
+});
+
+import React from 'react';
+import { StyleSheet, Text, View, TouchableOpacity } from 'react-native';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router';
+
+export default function QrAccessScreen() {
+  const router = useRouter();
+
+  return (
+    <View style={styles.container}>
+      {/* Header interno */}
+      <View style={styles.header}>
+        <TouchableOpacity onPress={() => router.back()}>
+          <Ionicons name="arrow-back" size={24} color="#fff" />
+        </TouchableOpacity>
+        <Text style={styles.headerTitle}>Mi Acceso</Text>
+        <TouchableOpacity>
+          <Ionicons name="settings-outline" size={24} color="#fff" />
+        </TouchableOpacity>
+      </View>
+
+      {/* Tarjeta del Código QR */}
+      <View style={styles.qrCard}>
+        <View style={styles.userInfoRow}>
+          <View style={styles.avatarPlaceholder}>
+            <Ionicons name="person" size={28} color="#9ca3af" />
+          </View>
+          <View style={{ marginLeft: 12, flex: 1 }}>
+            <Text style={styles.userName}>Alex García</Text>
+            <Text style={styles.userRole}>Socio activo</Text>
+          </View>
+          <View style={styles.membershipBadge}>
+            <MaterialCommunityIcons name="check-circle" size={14} color="#22c55e" />
+            <Text style={styles.badgeText}>Membresía mensual</Text>
+          </View>
+        </View>
+
+        {/* Simulación del Código QR (Puedes instalar react-native-qrcode-svg para el real) */}
+        <View style={styles.qrContainerBox}>
+          <MaterialCommunityIcons name="qrcode" size={180} color="#000" />
+        </View>
+
+        <Text style={styles.instructionsText}>
+          Presenta este código en la entrada del gimnasio para acceder.
+        </Text>
+
+        <View style={styles.validBox}>
+          <MaterialCommunityIcons name="shield-check" size={18} color="#22c55e" />
+          <Text style={styles.validText}>Acceso válido • Hoy, 10:00 a 22:00</Text>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#111827', padding: 20 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 40, marginBottom: 20 },
+  headerTitle: { color: '#fff', fontSize: 18, fontWeight: 'bold' },
+  qrCard: { backgroundColor: '#1f2937', borderRadius: 20, padding: 20, alignItems: 'center', marginTop: 10 },
+  userInfoRow: { flexDirection: 'row', alignItems: 'center', width: '100%', marginBottom: 20 },
+  avatarPlaceholder: { width: 50, height: 50, borderRadius: 25, backgroundColor: '#374151', justifyContent: 'center', alignItems: 'center' },
+  userName: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
+  userRole: { color: '#9ca3af', fontSize: 12 },
+  membershipBadge: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#064e3b', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
+  badgeText: { color: '#34d399', fontSize: 10, fontWeight: '600', marginLeft: 4 },
+  qrContainerBox: { backgroundColor: '#fff', padding: 20, borderRadius: 16, marginVertical: 10, alignItems: 'center', justifyContent: 'center' },
+  instructionsText: { color: '#9ca3af', fontSize: 12, textAlign: 'center', marginVertical: 15 },
+  validBox: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111827', paddingVertical: 8, paddingHorizontal: 16, borderRadius: 10, width: '100%', justifyContent: 'center' },
+  validText: { color: '#22c55e', fontSize: 12, marginLeft: 6, fontWeight: '500' }
+});

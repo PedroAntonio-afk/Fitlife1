@@ -1,48 +1,65 @@
-export const THEME = {
-  colors: {
-    // Fondo general claro de las pantallas
-    background: '#F7F8FA',
-    // Tarjetas blancas ("Tu constancia", comidas, lista de ejercicios)
-    surface: '#FFFFFF',
-    // Fondo oscuro de las tarjetas destacadas ("En vivo" y banner de rutina)
-    surfaceInput: '#1C211D',
-    // Bordes sutiles de tarjetas y círculos pendientes
-    border: '#E5E7EB',
-    // Verde lima vibrante (logo "F", "32%", checkmarks, botón "Mi acceso")
-    primary: '#C5F028',
-    // Texto oscuro sobre los botones y badges verde lima
-    primaryDark: '#111613',
-    // Fondo suave derivado del verde lima
-    primaryMuted: 'rgba(197, 240, 40, 0.16)',
-    // Textos principales ("Buenas tardes, Alex", "Rutina de hoy")
-    text: '#111613',
-    // Subtítulos y descripciones ("Hoy toca superar tu mejor versión")
-    textMuted: '#6E7572',
-    // Etiquetas superiores en mayúsculas ("MARTES, 24 DE JUNIO")
-    textSecondary: '#949A97',
-    // Estados de error
-    error: '#EF4444',
-    errorMuted: 'rgba(239, 68, 68, 0.1)',
-    // Barra de navegación inferior blanca
-    tabBar: '#FFFFFF',
-    tabBarBorder: '#ECEEF0',
-    blue: '#5B5CE6',
-    orange: '#F06529',
+/**
+ * Below are the colors that are used in the app. The colors are defined in the light and dark mode.
+ * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://unistyl.es/), etc.
+ */
+
+import '@/global.css';
+
+import { Platform } from 'react-native';
+
+export const Colors = {
+  light: {
+    text: '#243128',
+    background: '#F3F6F2',
+    backgroundElement: '#E9EFE8',
+    backgroundSelected: '#DCE7DA',
+    textSecondary: '#56665A',
   },
-  radius: {
-    sm: 8,
-    md: 12,
-    lg: 16,
-    xl: 20,
-    xxl: 24,
-    pill: 9999,
-  },
-  spacing: {
-    xs: 4,
-    sm: 8,
-    md: 12,
-    lg: 16,
-    xl: 20,
-    xxl: 24,
+  dark: {
+    text: '#E8EEE9',
+    background: '#10151B',
+    backgroundElement: '#1A222A',
+    backgroundSelected: '#26313B',
+    textSecondary: '#AAB8AF',
   },
 } as const;
+
+export type ThemeColor = keyof typeof Colors.light & keyof typeof Colors.dark;
+
+export const Fonts = Platform.select({
+  ios: {
+    /** iOS `UIFontDescriptorSystemDesignDefault` */
+    sans: 'system-ui',
+    /** iOS `UIFontDescriptorSystemDesignSerif` */
+    serif: 'ui-serif',
+    /** iOS `UIFontDescriptorSystemDesignRounded` */
+    rounded: 'ui-rounded',
+    /** iOS `UIFontDescriptorSystemDesignMonospaced` */
+    mono: 'ui-monospace',
+  },
+  default: {
+    sans: 'normal',
+    serif: 'serif',
+    rounded: 'normal',
+    mono: 'monospace',
+  },
+  web: {
+    sans: 'var(--font-display)',
+    serif: 'var(--font-serif)',
+    rounded: 'var(--font-rounded)',
+    mono: 'var(--font-mono)',
+  },
+});
+
+export const Spacing = {
+  half: 2,
+  one: 4,
+  two: 8,
+  three: 16,
+  four: 24,
+  five: 32,
+  six: 64,
+} as const;
+
+export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
+export const MaxContentWidth = 800;

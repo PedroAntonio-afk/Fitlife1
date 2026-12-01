@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AuthSession, CustomExercise, MealRecipe, UserAccount, UserFitnessProgress, UserProfile } from '@/types/auth';
+import { backupUserToSqlite } from '@/services/database';
 
 /**
  * Claves centralizadas de AsyncStorage para FitLife
@@ -68,54 +69,14 @@ export async function getAllUsers(): Promise<UserAccount[]> {
 async function saveAllUsers(users: UserAccount[]): Promise<void> {
   try {
     await AsyncStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(users));
+    // Respaldo en SQLite para durabilidad ante cierres inesperados
+    for (const u of users) {
+      backupUserToSqlite(u).catch(() => {});
+    }
   } catch (error) {
     console.error('Error al guardar la lista de usuarios en AsyncStorage:', error);
     throw new Error('No se pudo guardar la información del usuario');
   }
-}
-
-/**
- * Construye los datos base iniciales del perfil para que coincidan con index.tsx.
- */
-export function buildDefaultUserProfile(name: string, date: Date = new Date()): UserProfile {
-  return {
-    name,
-    age: '28',
-    weight: '75',
-    height: '178',
-    targetDays: '5',
-    targetWeeks: '4',
-    membershipTier: 'Básico',
-    gender: 'Hombre',
-    fitnessGoal: 'Aumentar masa',
-    bodyComposition: {
-      muscleKg: 35.0,
-      fatPercentage: 17.5,
-      focus: 'Músculo',
-      lastLoggedDate: date.toISOString().split('T')[0],
-    },
-    memberSince: formatMemberSinceDate(date),
-  };
-}
-
-/**
- * Garantiza que una cuenta existente tenga su perfil y fecha memberSince completos.
- * Devuelve true si la cuenta requirió reparación y debe guardarse.
- */
-function ensureAccountProfile(account: UserAccount): boolean {
-  if (!account.profile) {
-    const fallbackName = account.email.split('@')[0] || 'Atleta';
-    const createdDate = account.createdAt ? new Date(account.createdAt) : new Date();
-    account.profile = buildDefaultUserProfile(fallbackName, createdDate);
-    return true;
-  }
-
-  if (!account.profile.memberSince) {
-    account.profile.memberSince = formatMemberSinceDate(account.createdAt);
-    return true;
-  }
-
-  return false;
 }
 
 /**
@@ -127,8 +88,7 @@ export async function registerAccount(
   password: string,
   profile: UserProfile
 ): Promise<UserAccount> {
-  const normalizedEmail = (email ?? '').trim().toLowerCase();
-  const normalizedPassword = (password ?? '').trim();
+  const normalizedEmail = email.trim().toLowerCase();
   const users = await getAllUsers();
 
   const userExists = users.some((u) => u.email.toLowerCase() === normalizedEmail);
@@ -138,24 +98,20 @@ export async function registerAccount(
 
   const now = new Date();
   const createdAtIso = now.toISOString();
-  const defaultProfile = buildDefaultUserProfile(normalizedEmail.split('@')[0] || 'Atleta', now);
-  // Respaldo defensivo en caso de recibir un perfil nulo o incompleto
-  const safeProfile: UserProfile = {
-    ...defaultProfile,
-    ...(profile ?? {}),
-    membershipTier: profile?.membershipTier || defaultProfile.membershipTier,
-    memberSince: profile?.memberSince || defaultProfile.memberSince,
-  };
+  const memberSinceFormatted = profile.memberSince || formatMemberSinceDate(now);
 
   const newAccount: UserAccount = {
     id: `fit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
     email: normalizedEmail,
-    password: normalizedPassword,
+    password: password.trim(),
     createdAt: createdAtIso,
-    profile: safeProfile,
+    profile: {
+      ...profile,
+      membershipTier: profile.membershipTier || 'Básico',
+      memberSince: memberSinceFormatted,
+    },
     progress: DEFAULT_INITIAL_PROGRESS,
     customExercises: [],
-    customMeals: [],
   };
 
   users.push(newAccount);
@@ -176,20 +132,20 @@ export async function registerAccount(
  * Valida las credenciales e inicia sesión.
  */
 export async function loginAccount(email: string, password: string): Promise<UserAccount> {
-  const normalizedEmail = (email ?? '').trim().toLowerCase();
-  const normalizedPassword = (password ?? '').trim();
+  const normalizedEmail = email.trim().toLowerCase();
   const users = await getAllUsers();
 
   const account = users.find(
-    (u) => u.email.toLowerCase() === normalizedEmail && (u.password ?? '') === normalizedPassword
+    (u) => u.email.toLowerCase() === normalizedEmail && u.password === password.trim()
   );
 
   if (!account) {
     throw new Error('Correo o contraseña incorrectos. Verifica tus datos.');
   }
 
-  // Garantizar que la cuenta tenga perfil y fecha de registro dinámica persistida
-  if (ensureAccountProfile(account)) {
+  // Garantizar que la cuenta tenga fecha de registro dinámica persistida
+  if (!account.profile.memberSince) {
+    account.profile.memberSince = formatMemberSinceDate(account.createdAt);
     await saveAllUsers(users);
   }
 
@@ -239,8 +195,9 @@ export async function getCurrentUser(): Promise<UserAccount | null> {
   const currentUser = users.find((u) => u.id === session.userId);
   if (!currentUser) return null;
 
-  // Si la cuenta registrada previamente no tenía perfil o memberSince, lo reparamos y guardamos
-  if (ensureAccountProfile(currentUser)) {
+  // Si la cuenta registrada previamente no tenía memberSince, lo calculamos de createdAt y guardamos
+  if (!currentUser.profile.memberSince) {
+    currentUser.profile.memberSince = formatMemberSinceDate(currentUser.createdAt);
     saveAllUsers(users).catch((err) => console.log('Error actualizando memberSince:', err));
   }
 
@@ -345,6 +302,35 @@ export async function getCustomMeals(userId: string): Promise<MealRecipe[]> {
   const users = await getAllUsers();
   const user = users.find((u) => u.id === userId);
   return user?.customMeals || [];
+}
+
+/**
+ * Actualiza la contraseña de la cuenta activa previa validación de la actual.
+ */
+export async function updateUserPassword(
+  userId: string,
+  currentPass: string,
+  newPass: string
+): Promise<{ success: boolean; message: string }> {
+  try {
+    const users = await getAllUsers();
+    const userIndex = users.findIndex((u) => u.id === userId);
+
+    if (userIndex === -1) {
+      return { success: false, message: 'Usuario no encontrado.' };
+    }
+
+    if (users[userIndex].password !== currentPass.trim()) {
+      return { success: false, message: 'La contraseña actual no es correcta.' };
+    }
+
+    users[userIndex].password = newPass.trim();
+    await saveAllUsers(users);
+    return { success: true, message: 'Contraseña actualizada con éxito.' };
+  } catch (error) {
+    console.error('Error al actualizar la contraseña:', error);
+    return { success: false, message: 'No se pudo actualizar la contraseña.' };
+  }
 }
 
 /**

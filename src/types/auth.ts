@@ -1,81 +1,67 @@
-export type MembershipTier = 'Básico' | 'Intermedio' | 'Pro' | 'PRO' | 'VIP';
+/**
+ * Tipos e interfaces para el sistema de autenticación, perfil y fitness de FitLife
+ */
+
+export type MembershipTier = 'Básico' | 'Intermedio' | 'Pro';
 
 export type Gender = 'Hombre' | 'Mujer' | 'Otro';
 
 export type FitnessGoal = 'Aumentar masa' | 'Adelgazar' | 'Ganar fuerza';
 
+export type ThemeMode = 'dark' | 'light';
+
 export interface BodyComposition {
-  muscleKg: number;
-  fatPercentage: number;
-  focus: 'Músculo' | 'Grasa' | 'Recomposición';
-  lastLoggedDate: string;
+  muscleKg: number; // Masa muscular estimada (kg)
+  fatPercentage: number; // Porcentaje de grasa corporal (%)
+  focus: 'Músculo' | 'Grasa' | 'Recomposición'; // Enfoque actual de composición física
+  lastLoggedDate?: string;
 }
 
 export interface UserProfile {
   name: string;
   age: string;
-  weight: string;
-  height: string;
-  targetDays: string;
-  targetWeeks: string;
+  weight: string; // en kg (30 - 350 kg)
+  height: string; // en cm (100 - 250 cm)
+  targetDays: string; // días meta por semana (ej. 5)
+  targetWeeks: string; // semanas duración del plan
   avatarUri?: string | null;
-  membershipTier?: MembershipTier;
-  memberSince?: string;
-  gender?: Gender;
-  fitnessGoal?: FitnessGoal;
-  bodyComposition?: BodyComposition;
+  membershipTier: MembershipTier; // Plan de membresía seleccionado
+  memberSince?: string; // Fecha legible de registro guardada en storage
+  gender?: Gender; // Género: 'Hombre' | 'Mujer' | 'Otro'
+  pronouns?: string; // Pronombres: 'Él', 'Ella', 'Elle' u otro
+  themeMode?: ThemeMode; // 'dark' | 'light'
+  fitnessGoal?: FitnessGoal; // 'Aumentar masa' | 'Adelgazar' | 'Ganar fuerza'
+  bodyComposition?: BodyComposition; // Crecimiento de músculo vs grasa
 }
-
-export type CompletedMeals = Record<string, boolean>;
 
 export interface UserFitnessProgress {
   daysCompleted: number;
   minutesTrained: number;
   kcalBurned: number;
-  waterGlasses?: number;
-  waterMilliliters?: number;
-  completedMeals?: CompletedMeals;
-  lastWorkoutDate?: string | null;
-  lastCompletedWorkoutDate?: string | null;
-}
-
-export type UserProgress = UserFitnessProgress;
-
-export interface AuthSession {
-  userId: string;
-  email: string;
-  isLoggedIn: boolean;
-  lastLogin: string;
-}
-
-export interface UserAccount {
-  id: string;
-  email: string;
-  password?: string;
-  createdAt?: string;
-  profile: UserProfile;
-  progress: UserFitnessProgress;
-  customExercises?: CustomExercise[];
-  customMeals?: MealRecipe[];
+  waterMilliliters: number; // en mililitros limpios (ej. 250, 500, 750, 1000)
+  lastCompletedWorkoutDate?: string | null; // fecha 'YYYY-MM-DD'
+  completedMeals: {
+    [mealId: string]: boolean;
+  };
 }
 
 export interface CustomExercise {
   id: string;
   title: string;
-  details?: string;
   focus: string;
-  image?: string;
-  minutes?: string;
-  caloriesBurned?: number;
-  description?: string;
-  imageUri?: string;
-  createdAt?: string;
+  minutes: string;
+  sets?: number;
+  reps?: string;
+  isSuperset?: boolean;
+  supersetNote?: string;
+  caloriesBurned: number;
+  description: string;
+  imageUri: string;
+  createdAt: string;
 }
 
-export type MealCategory = 'desayuno' | 'almuerzo' | 'cena' | 'snack';
-
 export interface MealRecipe {
-  id: string;
+  id: string; // 'desayuno' | 'almuerzo' | 'cena' o id generado 'meal_...'
   title: string;
   subtitle: string;
   time: string;
@@ -86,6 +72,24 @@ export interface MealRecipe {
   image: string;
   ingredients: string[];
   steps: string[];
-  category?: MealCategory;
   isCustom?: boolean;
+  category?: 'desayuno' | 'almuerzo' | 'cena' | 'snack';
+}
+
+export interface UserAccount {
+  id: string; // identificador único del socio
+  email: string;
+  password: string; // clave almacenada localmente
+  createdAt: string;
+  profile: UserProfile;
+  progress: UserFitnessProgress;
+  customExercises?: CustomExercise[];
+  customMeals?: MealRecipe[];
+}
+
+export interface AuthSession {
+  userId: string;
+  email: string;
+  isLoggedIn: boolean;
+  lastLogin: string;
 }
