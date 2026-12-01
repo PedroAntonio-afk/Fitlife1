@@ -1,21 +1,33 @@
 export const THEME = {
   colors: {
-    background: '#0B111E',
-    surface: '#121A2C',
-    surfaceInput: '#0D1424',
-    border: '#1D273C',
-    primary: '#2EF07E',
-    primaryDark: '#0B111E',
-    primaryMuted: 'rgba(46, 240, 126, 0.1)',
-    text: '#FFFFFF',
-    textMuted: '#7E8B9F',
-    textSecondary: '#64748B',
+    // Fondo general claro de las pantallas
+    background: '#F7F8FA',
+    // Tarjetas blancas ("Tu constancia", comidas, lista de ejercicios)
+    surface: '#FFFFFF',
+    // Fondo oscuro de las tarjetas destacadas ("En vivo" y banner de rutina)
+    surfaceInput: '#1C211D',
+    // Bordes sutiles de tarjetas y círculos pendientes
+    border: '#E5E7EB',
+    // Verde lima vibrante (logo "F", "32%", checkmarks, botón "Mi acceso")
+    primary: '#C5F028',
+    // Texto oscuro sobre los botones y badges verde lima
+    primaryDark: '#111613',
+    // Fondo suave derivado del verde lima
+    primaryMuted: 'rgba(197, 240, 40, 0.16)',
+    // Textos principales ("Buenas tardes, Alex", "Rutina de hoy")
+    text: '#111613',
+    // Subtítulos y descripciones ("Hoy toca superar tu mejor versión")
+    textMuted: '#6E7572',
+    // Etiquetas superiores en mayúsculas ("MARTES, 24 DE JUNIO")
+    textSecondary: '#949A97',
+    // Estados de error
     error: '#EF4444',
     errorMuted: 'rgba(239, 68, 68, 0.1)',
-    tabBar: '#070C16',
-    tabBarBorder: '#141D2F',
-    blue: '#38BDF8',
-    orange: '#F59E0B',
+    // Barra de navegación inferior blanca
+    tabBar: '#FFFFFF',
+    tabBarBorder: '#ECEEF0',
+    blue: '#5B5CE6',
+    orange: '#F06529',
   },
   radius: {
     sm: 8,
@@ -33,4 +45,4 @@ export const THEME = {
     xl: 20,
     xxl: 24,
   },
-};
+} as const;
