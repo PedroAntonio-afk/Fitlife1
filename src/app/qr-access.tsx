@@ -1,25 +1,41 @@
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
-import { Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
-import { getCurrentUser } from '@/services/storage';
+import { getCurrentUserWithStatus } from '@/services/storage';
+import { DataSourceKind } from '@/services/supabaseData';
 import { UserAccount } from '@/types/auth';
 
 export default function QrAccessScreen() {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [dataSource, setDataSource] = useState<DataSourceKind>('empty');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  async function loadUser() {
-    const user = await getCurrentUser();
-    if (user) setCurrentUser(user);
-  }
+  const loadUser = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    const result = await getCurrentUserWithStatus();
+    setDataSource(result.source);
+    if (result.data) {
+      setCurrentUser(result.data);
+      setErrorMsg(result.errorMessage);
+    } else if (result.source === 'empty') {
+      router.replace('/auth');
+    } else {
+      setCurrentUser(null);
+      setErrorMsg(result.errorMessage || 'No se pudo cargar tu credencial desde Supabase.');
+    }
+    setLoading(false);
+  }, [router]);
 
   useEffect(() => {
     // La pantalla obtiene la sesión actual de forma asíncrona.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadUser();
-  }, []);
+  }, [loadUser]);
 
   const userName = currentUser?.profile.name || 'Socio FitLife';
   const membershipTier = currentUser?.profile.membershipTier || 'Básico';
@@ -41,7 +57,29 @@ export default function QrAccessScreen() {
       </View>
 
       {/* Tarjeta del Código QR con Foto Integrada */}
-      <View style={styles.qrCard}>
+      {loading ? (
+        <View style={[styles.qrCard, { alignItems: 'center', paddingVertical: 40 }]}>
+          <ActivityIndicator size="large" color="#2EF07E" />
+          <Text style={[styles.instructionsText, { marginTop: 12 }]}>Cargando credencial desde Supabase...</Text>
+        </View>
+      ) : !currentUser ? (
+        <View style={[styles.qrCard, { alignItems: 'center', paddingVertical: 30 }]}>
+          <Ionicons name="cloud-offline-outline" size={38} color="#EF4444" />
+          <Text style={[styles.userName, { marginTop: 10, textAlign: 'center' }]}>Sin conexión con Supabase</Text>
+          <Text style={styles.instructionsText}>{errorMsg}</Text>
+          <TouchableOpacity
+            onPress={loadUser}
+            style={{ backgroundColor: '#2EF07E', paddingHorizontal: 18, paddingVertical: 10, borderRadius: 10 }}>
+            <Text style={{ color: '#0A0E14', fontWeight: '800' }}>Reintentar</Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <View style={styles.qrCard}>
+          {dataSource === 'cache' && errorMsg ? (
+            <View style={{ backgroundColor: 'rgba(245, 158, 11, 0.14)', borderRadius: 10, padding: 10, marginBottom: 12 }}>
+              <Text style={{ color: '#FDE68A', fontSize: 11, fontWeight: '700', textAlign: 'center' }}>{errorMsg}</Text>
+            </View>
+          ) : null}
         <View style={styles.userInfoRow}>
           {avatarUri ? (
             <Image source={{ uri: avatarUri }} style={styles.avatarImage} />
@@ -73,7 +111,8 @@ export default function QrAccessScreen() {
           <MaterialCommunityIcons name="clock-outline" size={16} color="#2EF07E" />
           <Text style={styles.validText}>Acceso válido • Hoy, 10:00 a 22:00</Text>
         </View>
-      </View>
+        </View>
+      )}
     </View>
   );
 }

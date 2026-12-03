@@ -49,6 +49,13 @@ CREATE POLICY "profiles_update_own"
     USING (auth.uid() = id)
     WITH CHECK (auth.uid() = id);
 
+-- Inserción de emergencia si un usuario autenticado aún no tiene perfil (solo como socio)
+DROP POLICY IF EXISTS "profiles_insert_own" ON public.profiles;
+CREATE POLICY "profiles_insert_own"
+    ON public.profiles FOR INSERT
+    TO authenticated
+    WITH CHECK (auth.uid() = id AND role = 'socio');
+
 -- Administración total para admins
 CREATE POLICY "profiles_admin_all"
     ON public.profiles FOR ALL
@@ -179,27 +186,32 @@ CREATE POLICY "water_logs_own_update"
 -- ----------------------------------------------------------------------------
 -- 9. Políticas para public.meals
 -- ----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "meals_select_system_or_own" ON public.meals;
 CREATE POLICY "meals_select_system_or_own"
     ON public.meals FOR SELECT
     TO authenticated
-    USING (is_system = true OR created_by = auth.uid() OR public.is_admin());
+    USING (is_custom = false OR created_by = auth.uid() OR public.is_admin());
 
+DROP POLICY IF EXISTS "meals_insert_own" ON public.meals;
 CREATE POLICY "meals_insert_own"
     ON public.meals FOR INSERT
     TO authenticated
-    WITH CHECK (created_by = auth.uid() AND is_system = false);
+    WITH CHECK (created_by = auth.uid() AND is_custom = true);
 
+DROP POLICY IF EXISTS "meals_update_own" ON public.meals;
 CREATE POLICY "meals_update_own"
     ON public.meals FOR UPDATE
     TO authenticated
-    USING (created_by = auth.uid() AND is_system = false)
-    WITH CHECK (created_by = auth.uid() AND is_system = false);
+    USING (created_by = auth.uid() AND is_custom = true)
+    WITH CHECK (created_by = auth.uid() AND is_custom = true);
 
+DROP POLICY IF EXISTS "meals_delete_own" ON public.meals;
 CREATE POLICY "meals_delete_own"
     ON public.meals FOR DELETE
     TO authenticated
-    USING (created_by = auth.uid() AND is_system = false);
+    USING (created_by = auth.uid() AND is_custom = true);
 
+DROP POLICY IF EXISTS "meals_admin_all" ON public.meals;
 CREATE POLICY "meals_admin_all"
     ON public.meals FOR ALL
     TO authenticated
@@ -307,16 +319,41 @@ CREATE POLICY "avatars_delete_own"
         (storage.foldername(name))[1] = auth.uid()::text
     );
 
--- Políticas de Storage para meal-photos
+-- Políticas de Storage para meal-photos (Privadas por carpeta de usuario o admin)
+DROP POLICY IF EXISTS "meal_photos_select_auth" ON storage.objects;
 CREATE POLICY "meal_photos_select_auth"
     ON storage.objects FOR SELECT
     TO authenticated
-    USING (bucket_id = 'meal-photos');
+    USING (
+        bucket_id = 'meal-photos' AND (
+            (storage.foldername(name))[1] = auth.uid()::text OR
+            public.is_admin()
+        )
+    );
 
+DROP POLICY IF EXISTS "meal_photos_insert_own" ON storage.objects;
 CREATE POLICY "meal_photos_insert_own"
     ON storage.objects FOR INSERT
     TO authenticated
     WITH CHECK (
+        bucket_id = 'meal-photos' AND
+        (storage.foldername(name))[1] = auth.uid()::text
+    );
+
+DROP POLICY IF EXISTS "meal_photos_update_own" ON storage.objects;
+CREATE POLICY "meal_photos_update_own"
+    ON storage.objects FOR UPDATE
+    TO authenticated
+    USING (
+        bucket_id = 'meal-photos' AND
+        (storage.foldername(name))[1] = auth.uid()::text
+    );
+
+DROP POLICY IF EXISTS "meal_photos_delete_own" ON storage.objects;
+CREATE POLICY "meal_photos_delete_own"
+    ON storage.objects FOR DELETE
+    TO authenticated
+    USING (
         bucket_id = 'meal-photos' AND
         (storage.foldername(name))[1] = auth.uid()::text
     );

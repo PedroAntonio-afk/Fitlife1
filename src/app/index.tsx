@@ -1,10 +1,9 @@
 import { Feather, Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { router } from 'expo-router';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Dimensions,
   Image,
   KeyboardAvoidingView,
   Modal,
@@ -24,19 +23,29 @@ import { MuscleFatCalculator } from '@/components/MuscleFatCalculator';
 import { QrStatusModal } from '@/components/QrStatusModal';
 import { WarmupInteractiveModal } from '@/components/WarmupInteractiveModal';
 import { WeeklyCalendarScheduler } from '@/components/WeeklyCalendarScheduler';
-import { getOmsMealRecipes, getOmsRoutineExercises, OmsExercise } from '@/data/omsRecommendations';
 import {
   addCustomExercise,
   addCustomMeal,
   formatMemberSinceDate,
-  getCurrentUser,
-  getCustomExercises,
-  getCustomMeals,
+  getCurrentUserWithStatus,
   logoutAccount,
   updateCurrentUserProfile,
   updateCurrentUserProgress,
   updateUserPassword,
 } from '@/services/storage';
+import {
+  DataSourceKind,
+  deleteCustomExerciseInSupabase,
+  deleteCustomMealInSupabase,
+  fetchExercisesForUser,
+  fetchGymCapacity,
+  fetchMealsForUser,
+  GymCapacityInfo,
+  mapRoutineToCustomExercise,
+  RoutineExercise,
+  toggleExerciseCompletionInSupabase,
+  toggleMealCompletionInSupabase,
+} from '@/services/supabaseData';
 import {
   BodyComposition,
   CustomExercise,
@@ -50,8 +59,6 @@ import {
 import { calculateOmsNutritionTargets } from '@/utils/healthCalculations';
 import { validatePassword, validateUserName } from '@/utils/security';
 
-const { width: SCREEN_WIDTH } = Dimensions.get('window');
-
 // Costos oficiales de membresías
 const MEMBERSHIP_PRICING: Record<MembershipTier, { cost: string; desc: string }> = {
   Básico: { cost: '$399 MXN / mes', desc: 'Acceso a sala de musculación y vestuarios estándar.' },
@@ -63,6 +70,9 @@ export default function FitLifeApp() {
   // Estado de usuario y sesión
   const [currentAccount, setCurrentAccount] = useState<UserAccount | null>(null);
   const [isInitializing, setIsInitializing] = useState(true);
+  const [initialLoadError, setInitialLoadError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<DataSourceKind>('empty');
+  const [syncBannerMessage, setSyncBannerMessage] = useState<string | null>(null);
   const [activeNav, setActiveNav] = useState<'Inicio' | 'Rutinas' | 'Dieta' | 'Perfil'>('Inicio');
 
   // Tema Claro / Oscuro dinámico
@@ -100,36 +110,32 @@ export default function FitLifeApp() {
   // Estado del botón de guardar datos personales
   const [profileSaveStatus, setProfileSaveStatus] = useState<'normal' | 'saved'>('normal');
 
-  // Composición Física
-  const [bodyComposition, setBodyComposition] = useState<BodyComposition>({
-    muscleKg: 35.0,
-    fatPercentage: 17.5,
-    focus: 'Músculo',
-    lastLoggedDate: new Date().toISOString().split('T')[0],
-  });
+  // Composición Física real desde Supabase (null si aún no hay mediciones guardadas)
+  const [bodyComposition, setBodyComposition] = useState<BodyComposition | null>(null);
 
-  // Progreso físico
-  const [progressDays, setProgressDays] = useState(3);
-  const [progressMins, setProgressMins] = useState(45);
-  const [waterMilliliters, setWaterMilliliters] = useState(1500);
+  // Progreso físico real desde Supabase
+  const [progressDays, setProgressDays] = useState(0);
+  const [progressMins, setProgressMins] = useState(0);
+  const [waterMilliliters, setWaterMilliliters] = useState(0);
   const [lastWorkoutDate, setLastWorkoutDate] = useState<string | null>(null);
 
-  // Aforo en vivo simulado
-  const [occupancyPercent, setOccupancyPercent] = useState(58);
-  const TOTAL_GYM_CAPACITY = 80;
+  // Aforo y horario reales desde Supabase (public.gym_capacity_settings)
+  const [gymCapacity, setGymCapacity] = useState<GymCapacityInfo | null>(null);
+  const [capacityStatus, setCapacityStatus] = useState<DataSourceKind>('empty');
+  const [capacityError, setCapacityError] = useState<string | null>(null);
 
-  // Rutinas y ejercicios
+  // Rutinas y ejercicios reales desde Supabase (public.exercises)
   const [activeRoutineTab, setActiveRoutineTab] = useState<'Hoy' | 'Semana' | 'Biblioteca'>('Hoy');
-  const [routineExercises, setRoutineExercises] = useState<OmsExercise[]>([]);
+  const [routineExercises, setRoutineExercises] = useState<RoutineExercise[]>([]);
+  const [exercisesStatus, setExercisesStatus] = useState<DataSourceKind>('empty');
+  const [exercisesError, setExercisesError] = useState<string | null>(null);
   const [customExercisesList, setCustomExercisesList] = useState<CustomExercise[]>([]);
 
-  // Comidas y recetas
-  const [customMealsList, setCustomMealsList] = useState<MealRecipe[]>([]);
-  const [completedMeals, setCompletedMeals] = useState<Record<string, boolean>>({
-    desayuno: true,
-    almuerzo: false,
-    cena: false,
-  });
+  // Comidas y recetas reales desde Supabase (public.meals)
+  const [allMealsList, setAllMealsList] = useState<MealRecipe[]>([]);
+  const [mealsStatus, setMealsStatus] = useState<DataSourceKind>('empty');
+  const [mealsError, setMealsError] = useState<string | null>(null);
+  const [completedMeals, setCompletedMeals] = useState<Record<string, boolean>>({});
 
   // MODALES
   const [showQrStatusModal, setShowQrStatusModal] = useState(false);
@@ -153,10 +159,10 @@ export default function FitLifeApp() {
 
   // Formulario nuevo ejercicio
   const [newExTitle, setNewExTitle] = useState('');
-  const [newExFocus, setNewExFocus] = useState('Fuerza');
+  const newExFocus = 'Fuerza';
   const [newExSets, setNewExSets] = useState('4');
   const [newExReps, setNewExReps] = useState('10 - 12 reps');
-  const [newExIsSuperset, setNewExIsSuperset] = useState(false);
+  const newExIsSuperset = false;
   const [newExMinutes, setNewExMinutes] = useState('30');
   const [newExDescription, setNewExDescription] = useState('');
   const [newExImageUri, setNewExImageUri] = useState<string | null>(null);
@@ -164,14 +170,14 @@ export default function FitLifeApp() {
   // Formulario nueva comida con foto (Cámara / Galería)
   const [newMealTitle, setNewMealTitle] = useState('');
   const [newMealSubtitle, setNewMealSubtitle] = useState('');
-  const [newMealCategory, setNewMealCategory] = useState<'desayuno' | 'almuerzo' | 'cena' | 'snack'>('desayuno');
+  const newMealCategory: 'desayuno' | 'almuerzo' | 'cena' | 'snack' = 'desayuno';
   const [newMealCalories, setNewMealCalories] = useState('400');
   const [newMealProtein, setNewMealProtein] = useState('30');
   const [newMealCarbs, setNewMealCarbs] = useState('40');
-  const [newMealFat, setNewMealFat] = useState('12');
+  const newMealFat = '12';
   const [newMealImage, setNewMealImage] = useState<string | null>(null);
   const [newMealIngredients, setNewMealIngredients] = useState('');
-  const [newMealSteps, setNewMealSteps] = useState('');
+  const newMealSteps: string = '';
 
   // Formulario cambio de contraseña
   const [currentPasswordInput, setCurrentPasswordInput] = useState('');
@@ -222,74 +228,141 @@ export default function FitLifeApp() {
     return () => clearInterval(interval);
   }, []);
 
-  async function loadUserData() {
+  const loadCatalogAndCapacity = useCallback(
+    async (
+      userId: string,
+      gender: Gender,
+      goal: FitnessGoal,
+      dateStr: string,
+      baseAccountStatus: DataSourceKind = 'supabase',
+      baseBanner: string | null = null
+    ) => {
+      const [capRes, exRes, mealsRes] = await Promise.all([
+        fetchGymCapacity(),
+        fetchExercisesForUser(userId, gender, goal, dateStr),
+        fetchMealsForUser(userId, goal, dateStr),
+      ]);
+
+      setGymCapacity(capRes.data);
+      setCapacityStatus(capRes.source);
+      setCapacityError(capRes.errorMessage);
+
+      setRoutineExercises(exRes.data);
+      setExercisesStatus(exRes.source);
+      setExercisesError(exRes.errorMessage);
+      setCustomExercisesList(exRes.data.filter((ex) => ex.isCustom).map(mapRoutineToCustomExercise));
+
+      setAllMealsList(mealsRes.data.meals);
+      setMealsStatus(mealsRes.source);
+      setMealsError(mealsRes.errorMessage);
+      setCompletedMeals(mealsRes.data.consumedByCategory);
+
+      const sources = [baseAccountStatus, capRes.source, exRes.source, mealsRes.source];
+      const cacheMsg = [baseBanner, capRes.errorMessage, exRes.errorMessage, mealsRes.errorMessage].find(
+        (msg, idx) => msg && sources[idx] === 'cache'
+      );
+      const errMsg = [baseBanner, capRes.errorMessage, exRes.errorMessage, mealsRes.errorMessage].find(
+        (msg, idx) => msg && sources[idx] === 'error'
+      );
+
+      if (sources.includes('cache')) {
+        setSyncStatus('cache');
+        setSyncBannerMessage(
+          cacheMsg || 'Modo sin conexión: mostrando copia local sincronizada desde Supabase.'
+        );
+      } else if (sources.includes('error')) {
+        setSyncStatus('error');
+        setSyncBannerMessage(errMsg || 'Error de conexión al consultar uno o más módulos en Supabase.');
+      } else {
+        setSyncStatus('supabase');
+        setSyncBannerMessage(null);
+      }
+    },
+    []
+  );
+
+  const loadUserData = useCallback(async () => {
+    setIsInitializing(true);
+    setInitialLoadError(null);
     try {
-      const user = await getCurrentUser();
+      const accountRes = await getCurrentUserWithStatus();
+
+      if (accountRes.source === 'empty' && !accountRes.data) {
+        setIsInitializing(false);
+        router.replace('/auth');
+        return;
+      }
+
+      if (accountRes.source === 'error' && !accountRes.data) {
+        setInitialLoadError(
+          accountRes.errorMessage ||
+            'No se pudo conectar con Supabase para cargar tu perfil. Verifica tu conexión o .env.'
+        );
+        setIsInitializing(false);
+        return;
+      }
+
+      const user = accountRes.data;
       if (!user) {
         setIsInitializing(false);
         router.replace('/auth');
         return;
       }
 
+      const resolvedGender = user.profile.gender || 'Hombre';
+      const resolvedGoal = user.profile.fitnessGoal || 'Aumentar masa';
+
       setCurrentAccount(user);
       setUserName(user.profile.name);
       setUserAge(user.profile.age || '28');
       setUserWeight(user.profile.weight || '75');
       setUserHeight(user.profile.height || '178');
-      setUserGender(user.profile.gender || 'Hombre');
-      setUserPronouns(user.profile.pronouns || (user.profile.gender === 'Mujer' ? 'Ella' : 'Él'));
-      setFitnessGoal(user.profile.fitnessGoal || 'Aumentar masa');
+      setUserGender(resolvedGender);
+      setUserPronouns(user.profile.pronouns || (resolvedGender === 'Mujer' ? 'Ella' : resolvedGender === 'Otro' ? 'Elle' : 'Él'));
+      setFitnessGoal(resolvedGoal);
       setMembershipTier(user.profile.membershipTier || 'Básico');
       setSelectedTierCandidate(user.profile.membershipTier || 'Básico');
       setProfileImage(user.profile.avatarUri || null);
       setMemberSince(user.profile.memberSince || formatMemberSinceDate(user.createdAt));
       if (user.profile.themeMode) setThemeMode(user.profile.themeMode);
 
-      if (user.profile.bodyComposition) {
-        setBodyComposition(user.profile.bodyComposition);
-      }
+      setBodyComposition(user.profile.bodyComposition ?? null);
+      setProgressDays(user.progress.daysCompleted ?? 0);
+      setProgressMins(user.progress.minutesTrained ?? 0);
+      setWaterMilliliters(user.progress.waterMilliliters ?? 0);
+      setLastWorkoutDate(user.progress.lastCompletedWorkoutDate ?? null);
 
-      if (user.progress) {
-        setProgressDays(user.progress.daysCompleted ?? 3);
-        setProgressMins(user.progress.minutesTrained ?? 45);
-        setWaterMilliliters(user.progress.waterMilliliters ?? 1500);
-        setLastWorkoutDate(user.progress.lastCompletedWorkoutDate ?? null);
-        if (user.progress.completedMeals) setCompletedMeals(user.progress.completedMeals);
-      }
-
-      // Cargar ejercicios y comidas personalizadas
-      const customEx = await getCustomExercises(user.id);
-      setCustomExercisesList(customEx);
-      const customM = await getCustomMeals(user.id);
-      setCustomMealsList(customM);
+      await loadCatalogAndCapacity(
+        user.id,
+        resolvedGender,
+        resolvedGoal,
+        todayIsoDate,
+        accountRes.source,
+        accountRes.errorMessage
+      );
 
       setIsInitializing(false);
-    } catch (e) {
-      console.error('Error al inicializar sesión:', e);
+    } catch (e: unknown) {
+      setInitialLoadError(
+        e instanceof Error ? e.message : 'No se pudo cargar la sesión desde Supabase.'
+      );
       setIsInitializing(false);
     }
-  }
+  }, [loadCatalogAndCapacity, todayIsoDate]);
 
-  // Carga inicial
+  // Carga inicial desde Supabase
   useEffect(() => {
-    // La carga asíncrona hidrata el perfil desde el almacenamiento local.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadUserData();
-  }, []);
+  }, [loadUserData]);
 
-  // Simulación reactiva de aforo en tiempo real (cada 6s)
+  // Recargar catálogo real desde Supabase si cambia género, objetivo o fecha con sesión activa
+  const currentAccountId = currentAccount?.id ?? null;
   useEffect(() => {
-    const interval = setInterval(() => {
-      setOccupancyPercent((prev) => {
-        const delta = Math.floor(Math.random() * 8) - 3;
-        const next = prev + delta;
-        if (next < 45) return 48;
-        if (next > 75) return 72;
-        return next;
-      });
-    }, 6000);
-    return () => clearInterval(interval);
-  }, []);
+    if (!currentAccountId) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    loadCatalogAndCapacity(currentAccountId, userGender, fitnessGoal, todayIsoDate);
+  }, [currentAccountId, userGender, fitnessGoal, todayIsoDate, loadCatalogAndCapacity]);
 
   // Temporizador para el ejercicio activo
   useEffect(() => {
@@ -305,23 +378,6 @@ export default function FitLifeApp() {
       if (interval) clearInterval(interval);
     };
   }, [isTimerRunning, exerciseTimer]);
-
-  // Actualización dinámica de ejercicios según Género y Objetivo (OMS)
-  useEffect(() => {
-    const dayNumber = Math.floor(new Date(`${todayIsoDate}T12:00:00`).getTime() / 86_400_000);
-    // Rotamos bloques diarios de 5 ejercicios; el primer bloque respeta la meta elegida.
-    const otherGoals = (['Aumentar masa', 'Adelgazar', 'Ganar fuerza'] as FitnessGoal[]).filter((goal) => goal !== fitnessGoal);
-    const dailyCatalog = [fitnessGoal, ...otherGoals].flatMap((goal) => getOmsRoutineExercises(userGender, goal));
-    const block = dayNumber % 3;
-    const omsList = dailyCatalog.slice(block * 5, block * 5 + 5);
-    // Si hoy ya se completó el entrenamiento, preservamos el check
-    if (lastWorkoutDate === todayIsoDate) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setRoutineExercises(omsList.map((e) => ({ ...e, completed: true })));
-    } else {
-      setRoutineExercises(omsList);
-    }
-  }, [userGender, fitnessGoal, lastWorkoutDate, todayIsoDate]);
 
   const showAlert = (
     title: string,
@@ -344,20 +400,20 @@ export default function FitLifeApp() {
     });
   };
 
-  // Requerimientos Nutricionales Dinámicos de la OMS
+  // Requerimientos Nutricionales Dinámicos de la OMS (fórmulas sobre datos reales del perfil)
   const targets = useMemo(() => {
     const w = parseFloat(userWeight) || 75;
     const h = parseFloat(userHeight) || 178;
     const a = parseInt(userAge, 10) || 28;
-    return calculateOmsNutritionTargets(w, h, a, userGender, fitnessGoal, bodyComposition.focus);
-  }, [userWeight, userHeight, userAge, userGender, fitnessGoal, bodyComposition.focus]);
-
-  // Lista combinada de Comidas: Propuestas de la OMS + Recetas Propias del Usuario
-  const allMealsList: MealRecipe[] = useMemo(() => {
-    const omsDefaultDict = getOmsMealRecipes(userGender, fitnessGoal);
-    const defaults = Object.values(omsDefaultDict);
-    return [...defaults, ...customMealsList];
-  }, [userGender, fitnessGoal, customMealsList]);
+    return calculateOmsNutritionTargets(
+      w,
+      h,
+      a,
+      userGender,
+      fitnessGoal,
+      bodyComposition?.focus || 'Músculo'
+    );
+  }, [userWeight, userHeight, userAge, userGender, fitnessGoal, bodyComposition?.focus]);
 
   // Totales nutricionales dinámicos protegidos contra desbordes
   const nutritionTotals = useMemo(() => {
@@ -399,10 +455,13 @@ export default function FitLifeApp() {
       if (!res.canceled && res.assets[0]?.uri) {
         const uri = res.assets[0].uri;
         setProfileImage(uri);
-        if (currentAccount) await updateCurrentUserProfile(currentAccount.id, { avatarUri: uri });
+        if (currentAccount) {
+          const updatedAcc = await updateCurrentUserProfile(currentAccount.id, { avatarUri: uri });
+          if (updatedAcc?.profile.avatarUri) setProfileImage(updatedAcc.profile.avatarUri);
+        }
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: unknown) {
+      showAlert('Error al guardar foto', e instanceof Error ? e.message : 'No se pudo subir el avatar.', 'alert-circle', '#EF4444');
     }
   };
 
@@ -418,10 +477,13 @@ export default function FitLifeApp() {
       if (!res.canceled && res.assets[0]?.uri) {
         const uri = res.assets[0].uri;
         setProfileImage(uri);
-        if (currentAccount) await updateCurrentUserProfile(currentAccount.id, { avatarUri: uri });
+        if (currentAccount) {
+          const updatedAcc = await updateCurrentUserProfile(currentAccount.id, { avatarUri: uri });
+          if (updatedAcc?.profile.avatarUri) setProfileImage(updatedAcc.profile.avatarUri);
+        }
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: unknown) {
+      showAlert('Error al guardar foto', e instanceof Error ? e.message : 'No se pudo subir el avatar.', 'alert-circle', '#EF4444');
     }
   };
 
@@ -447,46 +509,81 @@ export default function FitLifeApp() {
   // CONFIRMACIÓN DE AGUA
   const handleConfirmWater = async () => {
     setShowWaterConfirmModal(false);
-    const updated = waterMilliliters + 250;
+    if (!currentAccount) return;
+    const prev = waterMilliliters;
+    const updated = prev + 250;
     setWaterMilliliters(updated);
-    if (currentAccount) await updateCurrentUserProgress(currentAccount.id, { waterMilliliters: updated });
+    try {
+      await updateCurrentUserProgress(currentAccount.id, { waterMilliliters: updated });
+    } catch (e: unknown) {
+      setWaterMilliliters(prev);
+      showAlert('Error al guardar agua', e instanceof Error ? e.message : 'No se pudo sincronizar con Supabase.', 'alert-circle', '#EF4444');
+    }
   };
 
   // MARCAR COMIDA YA CONSUMIDA
   const toggleMealCompleted = async (mealId: string) => {
-    const updated = { ...completedMeals, [mealId]: !completedMeals[mealId] };
-    setCompletedMeals(updated);
-    if (currentAccount) await updateCurrentUserProgress(currentAccount.id, { completedMeals: updated });
+    if (!currentAccount) return;
+    const prevMap = completedMeals;
+    const nextVal = !prevMap[mealId];
+    setCompletedMeals({ ...prevMap, [mealId]: nextVal });
+    try {
+      await toggleMealCompletionInSupabase(currentAccount.id, mealId, nextVal, todayIsoDate);
+    } catch (e: unknown) {
+      setCompletedMeals(prevMap);
+      showAlert('Error al sincronizar comida', e instanceof Error ? e.message : 'No se pudo actualizar en Supabase.', 'alert-circle', '#EF4444');
+    }
   };
 
   // CONFIRMAR EJERCICIO INDIVIDUAL
-  const handleConfirmSingleExercise = (exerciseId: string) => {
+  const handleConfirmSingleExercise = async (exerciseId: string) => {
+    if (!currentAccount) return;
+    const target = routineExercises.find((item) => item.id === exerciseId);
+    if (!target) return;
+    const nextCompleted = !target.completed;
     setRoutineExercises((prev) =>
-      prev.map((e) => (e.id === exerciseId ? { ...e, completed: !e.completed } : e))
+      prev.map((e) => (e.id === exerciseId ? { ...e, completed: nextCompleted } : e))
     );
+    try {
+      await toggleExerciseCompletionInSupabase(currentAccount.id, exerciseId, nextCompleted, todayIsoDate);
+    } catch (e: unknown) {
+      setRoutineExercises((prev) =>
+        prev.map((e) => (e.id === exerciseId ? { ...e, completed: target.completed } : e))
+      );
+      showAlert('Error de sincronización', e instanceof Error ? e.message : 'No se pudo guardar el progreso en Supabase.', 'alert-circle', '#EF4444');
+    }
   };
 
   // COMPLETAR ENTRENAMIENTO DE HOY
   const handleCompleteTodayWorkout = async () => {
+    if (!currentAccount) return;
     if (lastWorkoutDate === todayIsoDate) {
       showAlert('¡Completado!', 'Ya has registrado tu sesión de hoy. Tu descanso y nutrición son la clave.', 'check-decagram');
       return;
     }
-    const newDays = progressDays + 1;
-    const newMins = progressMins + 45;
-    setProgressDays(newDays);
-    setProgressMins(newMins);
-    setLastWorkoutDate(todayIsoDate);
-    setRoutineExercises((prev) => prev.map((e) => ({ ...e, completed: true })));
 
-    if (currentAccount) {
-      await updateCurrentUserProgress(currentAccount.id, {
+    const prevDays = progressDays;
+    const prevMins = progressMins;
+    const prevDate = lastWorkoutDate;
+    const newDays = prevDays + 1;
+    const sessionMins = 45;
+
+    try {
+      const updatedAccount = await updateCurrentUserProgress(currentAccount.id, {
         daysCompleted: newDays,
-        minutesTrained: newMins,
+        minutesTrained: sessionMins,
         lastCompletedWorkoutDate: todayIsoDate,
       });
+      setProgressDays(updatedAccount?.progress.daysCompleted ?? newDays);
+      setProgressMins(updatedAccount?.progress.minutesTrained ?? sessionMins);
+      setLastWorkoutDate(todayIsoDate);
+      showAlert('¡Meta Cumplida!', `Has registrado tu entrenamiento de hoy en Supabase. Llevas ${updatedAccount?.progress.daysCompleted ?? newDays} sesiones.`, 'trophy');
+    } catch (e: unknown) {
+      setProgressDays(prevDays);
+      setProgressMins(prevMins);
+      setLastWorkoutDate(prevDate);
+      showAlert('Error al registrar entrenamiento', e instanceof Error ? e.message : 'No se pudo conectar con Supabase.', 'alert-circle', '#EF4444');
     }
-    showAlert('¡Meta Cumplida!', `Has registrado tu entrenamiento de hoy. Llevas ${newDays} sesiones esta semana.`, 'trophy');
   };
 
   // GUARDAR PERFIL
@@ -511,10 +608,16 @@ export default function FitLifeApp() {
         themeMode,
       });
 
+      await loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate);
       setProfileSaveStatus('saved');
       setTimeout(() => setProfileSaveStatus('normal'), 3000);
-    } catch (e) {
-      showAlert('Error', 'No se pudieron guardar los datos.', 'alert-circle', '#EF4444');
+    } catch (err: unknown) {
+      showAlert(
+        'Error',
+        err instanceof Error ? err.message : 'No se pudieron guardar los datos en Supabase.',
+        'alert-circle',
+        '#EF4444'
+      );
     }
   };
 
@@ -524,6 +627,8 @@ export default function FitLifeApp() {
       showAlert('Campo requerido', 'Por favor ingresa el nombre de la comida.', 'food', '#EF4444');
       return;
     }
+    if (!currentAccount) return;
+
     const newMeal: MealRecipe = {
       id: `meal_${Date.now()}`,
       title: newMealTitle.trim(),
@@ -535,20 +640,37 @@ export default function FitLifeApp() {
       fat: parseInt(newMealFat, 10) || 10,
       image: newMealImage || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?q=80&w=600&auto=format&fit=crop',
       ingredients: newMealIngredients ? newMealIngredients.split(',').map((s) => s.trim()) : ['Ingredientes frescos'],
-      steps: newMealSteps ? newMealSteps.split('.').map((s) => s.trim()).filter(Boolean) : ['Preparar y disfrutar caliente.'],
+      steps: newMealSteps.trim()
+        ? newMealSteps
+            .split('.')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : ['Preparar y disfrutar caliente.'],
       isCustom: true,
       category: newMealCategory,
     };
 
-    if (currentAccount) {
-      const updated = await addCustomMeal(currentAccount.id, newMeal);
-      setCustomMealsList(updated);
+    try {
+      await addCustomMeal(currentAccount.id, newMeal);
+      await loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate);
+      setShowAddMealModal(false);
+      setNewMealTitle('');
+      setNewMealSubtitle('');
+      setNewMealImage(null);
+      showAlert('¡Receta Guardada!', 'Se guardó en Supabase y aparecerá en tu menú diario.', 'check-circle');
+    } catch (e: unknown) {
+      showAlert('Error al guardar comida', e instanceof Error ? e.message : 'No se pudo guardar en Supabase.', 'alert-circle', '#EF4444');
     }
-    setShowAddMealModal(false);
-    setNewMealTitle('');
-    setNewMealSubtitle('');
-    setNewMealImage(null);
-    showAlert('¡Receta Guardada!', 'Aparecerá en tu menú y sumará a tus macros cuando la marques.', 'check-circle');
+  };
+
+  const handleDeleteCustomMeal = async (mealId: string) => {
+    if (!currentAccount) return;
+    try {
+      await deleteCustomMealInSupabase(currentAccount.id, mealId);
+      await loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate);
+    } catch (e: unknown) {
+      showAlert('Error', e instanceof Error ? e.message : 'No se pudo eliminar la comida.', 'alert-circle', '#EF4444');
+    }
   };
 
   // GUARDAR EJERCICIO PERSONALIZADO EN BIBLIOTECA
@@ -557,6 +679,8 @@ export default function FitLifeApp() {
       showAlert('Campo requerido', 'Ingresa el nombre del ejercicio.', 'dumbbell', '#EF4444');
       return;
     }
+    if (!currentAccount) return;
+
     const newEx: CustomExercise = {
       id: `ex_c_${Date.now()}`,
       title: newExTitle.trim(),
@@ -572,14 +696,26 @@ export default function FitLifeApp() {
       createdAt: new Date().toISOString(),
     };
 
-    if (currentAccount) {
-      const updated = await addCustomExercise(currentAccount.id, newEx);
-      setCustomExercisesList(updated);
+    try {
+      await addCustomExercise(currentAccount.id, newEx);
+      await loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate);
+      setShowAddLibraryModal(false);
+      setNewExTitle('');
+      setNewExImageUri(null);
+      showAlert('Ejercicio Creado', 'Tu ejercicio se guardó en Supabase y está en tu biblioteca.', 'check-circle');
+    } catch (e: unknown) {
+      showAlert('Error al guardar ejercicio', e instanceof Error ? e.message : 'No se pudo guardar en Supabase.', 'alert-circle', '#EF4444');
     }
-    setShowAddLibraryModal(false);
-    setNewExTitle('');
-    setNewExImageUri(null);
-    showAlert('Ejercicio Creado', 'Tu ejercicio se encuentra disponible en tu biblioteca.', 'check-circle');
+  };
+
+  const handleDeleteCustomExercise = async (exerciseId: string) => {
+    if (!currentAccount) return;
+    try {
+      await deleteCustomExerciseInSupabase(currentAccount.id, exerciseId);
+      await loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate);
+    } catch (e: unknown) {
+      showAlert('Error', e instanceof Error ? e.message : 'No se pudo eliminar el ejercicio.', 'alert-circle', '#EF4444');
+    }
   };
 
   // CAMBIO SEGURO DE CONTRASEÑA
@@ -611,6 +747,31 @@ export default function FitLifeApp() {
       <View style={[styles.centeredContainer, { backgroundColor: colors.bg }]}>
         <ActivityIndicator size="large" color={colors.accent} />
         <Text style={[styles.loadingText, { color: colors.textSec }]}>Cargando tu experiencia FitLife...</Text>
+      </View>
+    );
+  }
+
+  if (initialLoadError && !currentAccount) {
+    return (
+      <View style={[styles.centeredContainer, { backgroundColor: colors.bg, paddingHorizontal: 28 }]}>
+        <Ionicons name="cloud-offline-outline" size={48} color={colors.danger} />
+        <Text style={[styles.headerGreeting, { color: colors.textMain, marginTop: 14, textAlign: 'center' }]}>
+          Error de conexión con Supabase
+        </Text>
+        <Text style={[styles.modalBodyText, { color: colors.textSec, marginTop: 8, textAlign: 'center' }]}>
+          {initialLoadError}
+        </Text>
+        <TouchableOpacity
+          style={[styles.actionButton, { backgroundColor: colors.accent, marginTop: 16, width: '100%' }]}
+          onPress={loadUserData}>
+          <Ionicons name="refresh" size={18} color="#0A0E14" />
+          <Text style={[styles.actionButtonText, { color: '#0A0E14' }]}>Reintentar conexión</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.actionButton, { backgroundColor: colors.chip, borderColor: colors.border, borderWidth: 1, marginTop: 10, width: '100%' }]}
+          onPress={() => router.replace('/auth')}>
+          <Text style={[styles.actionButtonText, { color: colors.textMain }]}>Ir a iniciar sesión</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -650,31 +811,84 @@ export default function FitLifeApp() {
             </Text>
           </View>
 
-          {/* Aforo en vivo */}
+          {/* Aforo en vivo desde Supabase */}
           <View style={[styles.cardBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <View style={styles.cardHeaderRow}>
+            {capacityStatus === 'error' && !gymCapacity ? (
+              <View>
+                <Text style={[styles.cardCategoryText, { color: colors.danger }]}>AFORO DEL GIMNASIO</Text>
+                <Text style={[styles.cardTitleText, { color: colors.textMain }]}>Sin conexión con Supabase</Text>
+                <Text style={[styles.cardSubtitleText, { color: colors.textSec }]}>
+                  {capacityError || 'No se pudo consultar el aforo actual en la base de datos.'}
+                </Text>
+                <TouchableOpacity
+                  style={{ marginTop: 10, alignSelf: 'flex-start' }}
+                  onPress={async () => {
+                    const res = await fetchGymCapacity();
+                    setGymCapacity(res.data);
+                    setCapacityStatus(res.source);
+                    setCapacityError(res.errorMessage);
+                  }}>
+                  <Text style={{ color: colors.accent, fontWeight: '800', fontSize: 13 }}>Reintentar aforo</Text>
+                </TouchableOpacity>
+              </View>
+            ) : !gymCapacity ? (
               <View>
                 <Text style={[styles.cardCategoryText, { color: colors.textMuted }]}>TU GIMNASIO, AHORA</Text>
-                <Text style={[styles.cardTitleText, { color: colors.textMain }]}>Espacio para ti</Text>
-                <Text style={[styles.cardSubtitleText, { color: colors.textSec }]}>Entrena seguro a tu ritmo.</Text>
-                <View style={styles.aforoBadgeRow}>
-                  <View style={[styles.aforoDot, { backgroundColor: occupancyPercent > 70 ? colors.danger : colors.accent }]} />
-                  <Text style={[styles.aforoStatusText, { color: colors.accent }]}>
-                    {occupancyPercent > 70 ? 'Aforo alto' : occupancyPercent > 50 ? 'Aforo moderado' : 'Aforo óptimo'}
-                  </Text>
+                <Text style={[styles.cardTitleText, { color: colors.textMain }]}>Sin datos de aforo</Text>
+                <Text style={[styles.cardSubtitleText, { color: colors.textSec }]}>
+                  Aún no hay configuración de aforo registrada en Supabase (`gym_capacity_settings`).
+                </Text>
+              </View>
+            ) : (
+              <>
+                <View style={styles.cardHeaderRow}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={[styles.cardCategoryText, { color: colors.textMuted }]}>TU GIMNASIO, AHORA</Text>
+                    <Text style={[styles.cardTitleText, { color: colors.textMain }]}>Espacio para ti</Text>
+                    <Text style={[styles.cardSubtitleText, { color: colors.textSec }]}>
+                      {gymCapacity.openingHours || 'Entrena seguro a tu ritmo.'}
+                    </Text>
+                    <View style={styles.aforoBadgeRow}>
+                      <View
+                        style={[
+                          styles.aforoDot,
+                          { backgroundColor: gymCapacity.occupancyPercent > 70 ? colors.danger : colors.accent },
+                        ]}
+                      />
+                      <Text style={[styles.aforoStatusText, { color: colors.accent }]}>
+                        {gymCapacity.occupancyPercent > 70
+                          ? 'Aforo alto'
+                          : gymCapacity.occupancyPercent > 50
+                            ? 'Aforo moderado'
+                            : 'Aforo óptimo'}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={[styles.occupancyCircle, { borderColor: colors.border }]}>
+                    <Text style={[styles.occupancyNumber, { color: colors.accent }]}>
+                      {gymCapacity.occupancyPercent}%
+                    </Text>
+                    <Text style={[styles.occupancyLabel, { color: colors.textMuted }]}>ocupación</Text>
+                  </View>
                 </View>
-              </View>
-              <View style={[styles.occupancyCircle, { borderColor: colors.border }]}>
-                <Text style={[styles.occupancyNumber, { color: colors.accent }]}>{occupancyPercent}%</Text>
-                <Text style={[styles.occupancyLabel, { color: colors.textMuted }]}>ocupación</Text>
-              </View>
-            </View>
-            <View style={[styles.cardFooterDivider, { borderTopColor: colors.border }]}>
-              <Text style={[styles.cardFooterText, { color: colors.textMuted }]}>
-                {Math.round((occupancyPercent / 100) * TOTAL_GYM_CAPACITY)} de {TOTAL_GYM_CAPACITY} personas en sala
-              </Text>
-              <Text style={[styles.cardFooterTag, { color: colors.accent }]}>En vivo</Text>
-            </View>
+                <View style={[styles.cardFooterDivider, { borderTopColor: colors.border }]}>
+                  <Text style={[styles.cardFooterText, { color: colors.textMuted }]}>
+                    {gymCapacity.currentOccupancy} de {gymCapacity.maxCapacity} personas en sala
+                  </Text>
+                  <TouchableOpacity
+                    onPress={async () => {
+                      const res = await fetchGymCapacity();
+                      setGymCapacity(res.data);
+                      setCapacityStatus(res.source);
+                      setCapacityError(res.errorMessage);
+                    }}>
+                    <Text style={[styles.cardFooterTag, { color: colors.accent }]}>
+                      {capacityStatus === 'cache' ? 'Copia offline' : 'Actualizar'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
           </View>
 
           {/* BOTÓN PASE QR DE ACCESO REAL */}
@@ -846,7 +1060,36 @@ export default function FitLifeApp() {
               </TouchableOpacity>
 
               {/* Lista de Ejercicios de Hoy */}
-              {routineExercises.map((exercise) => (
+              {exercisesStatus === 'error' && routineExercises.length === 0 ? (
+                <View style={[styles.emptyBox, { backgroundColor: colors.card, borderColor: colors.danger }]}>
+                  <Ionicons name="cloud-offline-outline" size={40} color={colors.danger} />
+                  <Text style={[styles.emptyBoxTitle, { color: colors.textMain }]}>Error al cargar rutinas</Text>
+                  <Text style={[styles.emptyBoxText, { color: colors.textSec }]}>
+                    {exercisesError || 'No se pudo conectar con Supabase para obtener tus ejercicios.'}
+                  </Text>
+                  {currentAccount ? (
+                    <TouchableOpacity
+                      style={[styles.actionButton, { backgroundColor: colors.accent, marginTop: 12, paddingHorizontal: 18 }]}
+                      onPress={() => loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate)}>
+                      <Text style={[styles.actionButtonText, { color: '#0A0E14' }]}>Reintentar</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              ) : routineExercises.length === 0 ? (
+                <View style={[styles.emptyBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
+                  <Ionicons name="barbell-outline" size={40} color={colors.textMuted} />
+                  <Text style={[styles.emptyBoxTitle, { color: colors.textMain }]}>Sin ejercicios en la base de datos</Text>
+                  <Text style={[styles.emptyBoxText, { color: colors.textSec }]}>
+                    No hay ejercicios registrados en Supabase para tu objetivo y género actuales.
+                  </Text>
+                  <TouchableOpacity
+                    style={[styles.actionButton, { backgroundColor: colors.accent, marginTop: 12, paddingHorizontal: 18 }]}
+                    onPress={() => setShowAddLibraryModal(true)}>
+                    <Text style={[styles.actionButtonText, { color: '#0A0E14' }]}>+ Agregar ejercicio propio</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                routineExercises.map((exercise) => (
                 <View
                   key={exercise.id}
                   style={[
@@ -903,7 +1146,7 @@ export default function FitLifeApp() {
                     </View>
                   </View>
                 </View>
-              ))}
+              )))}
             </View>
           )}
 
@@ -913,6 +1156,14 @@ export default function FitLifeApp() {
               routineExercises={routineExercises}
               onConfirmExercise={handleConfirmSingleExercise}
               userId={currentAccount?.id}
+              exercisesStatus={exercisesStatus}
+              exercisesError={exercisesError}
+              onRetryExercises={() => {
+                if (currentAccount) {
+                  loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate);
+                }
+              }}
+              onAddCustomExercisePress={() => setShowAddLibraryModal(true)}
             />
           )}
 
@@ -970,15 +1221,24 @@ export default function FitLifeApp() {
                       <Text style={[styles.exerciseInstructionsPreview, { color: colors.textMuted }]}>
                         {item.description}
                       </Text>
-                      <TouchableOpacity style={[styles.startExerciseBtn, { backgroundColor: colors.accent, alignSelf: 'flex-start', marginTop: 10 }]} onPress={() => {
-                        const restSeconds = 60;
-                        setActiveExerciseModal({ id: item.id, title: item.title, code: item.focus, image: item.imageUri, details: `${item.sets || 4} series × ${item.reps || '10 reps'} · ${item.minutes} min de duración · ${restSeconds} s de descanso`, instructions: item.description, restSeconds });
-                        setExerciseTimer(restSeconds);
-                        setIsTimerRunning(false);
-                      }}>
-                        <Feather name="info" size={14} color="#0A0E14" />
-                        <Text style={styles.startExerciseBtnText}>Ver ejercicio y temporizador</Text>
-                      </TouchableOpacity>
+                      <View style={[styles.exerciseActionsRow, { marginTop: 10 }]}>
+                        <TouchableOpacity
+                          style={[styles.startExerciseBtn, { backgroundColor: colors.accent }]}
+                          onPress={() => {
+                            const restSeconds = 60;
+                            setActiveExerciseModal({ id: item.id, title: item.title, code: item.focus, image: item.imageUri, details: `${item.sets || 4} series × ${item.reps || '10 reps'} · ${item.minutes} min de duración · ${restSeconds} s de descanso`, instructions: item.description, restSeconds });
+                            setExerciseTimer(restSeconds);
+                            setIsTimerRunning(false);
+                          }}>
+                          <Feather name="info" size={14} color="#0A0E14" />
+                          <Text style={styles.startExerciseBtnText}>Ver ejercicio y temporizador</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.checkExerciseBtn, { backgroundColor: colors.chip, borderColor: colors.danger }]}
+                          onPress={() => handleDeleteCustomExercise(item.id)}>
+                          <Ionicons name="trash-outline" size={16} color={colors.danger} />
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   </View>
                 ))
@@ -1061,7 +1321,38 @@ export default function FitLifeApp() {
 
           <Text style={[styles.sectionHeading, { color: colors.textMain, marginTop: 8 }]}>En tu menú diario</Text>
 
-          {allMealsList.map((meal) => {
+          {mealsStatus === 'error' && allMealsList.length === 0 ? (
+            <View style={[styles.emptyBox, { backgroundColor: colors.card, borderColor: colors.danger }]}>
+              <Ionicons name="cloud-offline-outline" size={40} color={colors.danger} />
+              <Text style={[styles.emptyBoxTitle, { color: colors.textMain }]}>Error al cargar comidas</Text>
+              <Text style={[styles.emptyBoxText, { color: colors.textSec }]}>
+                {mealsError || 'No se pudo conectar con Supabase para obtener el menú.'}
+              </Text>
+              {currentAccount ? (
+                <TouchableOpacity
+                  style={[styles.actionButton, { backgroundColor: colors.accent, marginTop: 12, paddingHorizontal: 18 }]}
+                  onPress={() => loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate)}>
+                  <Text style={[styles.actionButtonText, { color: '#0A0E14' }]}>Reintentar</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          ) : allMealsList.length === 0 ? (
+            <View style={[styles.emptyBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
+              <Ionicons name="restaurant-outline" size={40} color={colors.textMuted} />
+              <Text style={[styles.emptyBoxTitle, { color: colors.textMain }]}>Sin comidas registradas</Text>
+              <Text style={[styles.emptyBoxText, { color: colors.textSec }]}>
+                No hay comidas en Supabase para tu objetivo actual. Crea una receta propia o recarga el catálogo.
+              </Text>
+              {currentAccount ? (
+                <TouchableOpacity
+                  style={[styles.actionButton, { backgroundColor: colors.chip, borderColor: colors.border, borderWidth: 1, marginTop: 12, paddingHorizontal: 18 }]}
+                  onPress={() => loadCatalogAndCapacity(currentAccount.id, userGender, fitnessGoal, todayIsoDate)}>
+                  <Text style={[styles.actionButtonText, { color: colors.textMain }]}>Recargar menú</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          ) : (
+            allMealsList.map((meal) => {
             const isCompleted = !!completedMeals[meal.id];
 
             return (
@@ -1092,25 +1383,37 @@ export default function FitLifeApp() {
                   </Text>
                 </View>
 
-                {/* BOTÓN COMIDA YA CONSUMIDA */}
-                <TouchableOpacity
-                  style={[
-                    styles.mealCheckCircle,
-                    { backgroundColor: isCompleted ? colors.accent : colors.chip, borderColor: colors.accent },
-                  ]}
-                  onPress={(e) => {
-                    e.stopPropagation();
-                    toggleMealCompleted(meal.id);
-                  }}>
-                  <Ionicons
-                    name={isCompleted ? 'checkmark' : 'checkmark-outline'}
-                    size={18}
-                    color={isCompleted ? '#0A0E14' : colors.accent}
-                  />
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  {meal.isCustom ? (
+                    <TouchableOpacity
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        handleDeleteCustomMeal(meal.id);
+                      }}>
+                      <Ionicons name="trash-outline" size={18} color={colors.danger} />
+                    </TouchableOpacity>
+                  ) : null}
+
+                  {/* BOTÓN COMIDA YA CONSUMIDA */}
+                  <TouchableOpacity
+                    style={[
+                      styles.mealCheckCircle,
+                      { backgroundColor: isCompleted ? colors.accent : colors.chip, borderColor: colors.accent },
+                    ]}
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      toggleMealCompleted(meal.id);
+                    }}>
+                    <Ionicons
+                      name={isCompleted ? 'checkmark' : 'checkmark-outline'}
+                      size={18}
+                      color={isCompleted ? '#0A0E14' : colors.accent}
+                    />
+                  </TouchableOpacity>
+                </View>
               </TouchableOpacity>
             );
-          })}
+          }))}
         </View>
       </ScrollView>
     );
@@ -1201,21 +1504,31 @@ export default function FitLifeApp() {
                 </TouchableOpacity>
               </View>
 
-              <View style={styles.compositionMetricsRow}>
-                <View style={[styles.compositionMetricCard, { backgroundColor: colors.chip }]}>
-                  <Text style={[styles.compositionMetricVal, { color: colors.accent }]}>{bodyComposition.muscleKg} kg</Text>
-                  <Text style={[styles.compositionMetricLbl, { color: colors.textMuted }]}>Masa muscular</Text>
-                </View>
-                <View style={[styles.compositionMetricCard, { backgroundColor: colors.chip }]}>
-                  <Text style={[styles.compositionMetricVal, { color: '#38BDF8' }]}>{bodyComposition.fatPercentage}%</Text>
-                  <Text style={[styles.compositionMetricLbl, { color: colors.textMuted }]}>Grasa corporal</Text>
-                </View>
-              </View>
+              {bodyComposition ? (
+                <>
+                  <View style={styles.compositionMetricsRow}>
+                    <View style={[styles.compositionMetricCard, { backgroundColor: colors.chip }]}>
+                      <Text style={[styles.compositionMetricVal, { color: colors.accent }]}>{bodyComposition.muscleKg} kg</Text>
+                      <Text style={[styles.compositionMetricLbl, { color: colors.textMuted }]}>Masa muscular</Text>
+                    </View>
+                    <View style={[styles.compositionMetricCard, { backgroundColor: colors.chip }]}>
+                      <Text style={[styles.compositionMetricVal, { color: '#38BDF8' }]}>{bodyComposition.fatPercentage}%</Text>
+                      <Text style={[styles.compositionMetricLbl, { color: colors.textMuted }]}>Grasa corporal</Text>
+                    </View>
+                  </View>
 
-              <View style={[styles.compositionBarTrack, { backgroundColor: colors.chip }]}>
-                <View style={[styles.compositionBarMuscle, { flex: bodyComposition.muscleKg }]} />
-                <View style={[styles.compositionBarFat, { flex: bodyComposition.fatPercentage * 1.5 }]} />
-              </View>
+                  <View style={[styles.compositionBarTrack, { backgroundColor: colors.chip }]}>
+                    <View style={[styles.compositionBarMuscle, { flex: bodyComposition.muscleKg }]} />
+                    <View style={[styles.compositionBarFat, { flex: bodyComposition.fatPercentage * 1.5 }]} />
+                  </View>
+                </>
+              ) : (
+                <View style={{ paddingVertical: 8 }}>
+                  <Text style={{ color: colors.textSec, fontSize: 13, lineHeight: 19 }}>
+                    Sin mediciones registradas en Supabase aún. Toca el ícono de calculadora para evaluar y guardar tu primera composición corporal.
+                  </Text>
+                </View>
+              )}
             </View>
 
             {/* Formulario de Datos Personales con Estado Guardado Claro */}
@@ -1324,6 +1637,42 @@ export default function FitLifeApp() {
   return (
     <SafeAreaProvider>
       <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.bg }]} edges={['top', 'left', 'right']}>
+        {syncBannerMessage && (syncStatus === 'cache' || syncStatus === 'error') ? (
+          <View
+            style={{
+              backgroundColor: syncStatus === 'cache' ? 'rgba(245, 158, 11, 0.16)' : 'rgba(239, 68, 68, 0.16)',
+              borderBottomWidth: 1,
+              borderBottomColor: syncStatus === 'cache' ? '#F59E0B' : '#EF4444',
+              paddingHorizontal: 14,
+              paddingVertical: 8,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 8 }}>
+              <Ionicons
+                name={syncStatus === 'cache' ? 'cloud-offline-outline' : 'alert-circle-outline'}
+                size={16}
+                color={syncStatus === 'cache' ? '#FBBF24' : '#FCA5A5'}
+              />
+              <Text
+                style={{
+                  color: syncStatus === 'cache' ? '#FDE68A' : '#FECACA',
+                  fontSize: 12,
+                  fontWeight: '700',
+                  flex: 1,
+                }}
+                numberOfLines={2}>
+                {syncBannerMessage}
+              </Text>
+            </View>
+            <TouchableOpacity onPress={loadUserData}>
+              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: '800' }}>Reintentar</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
         {/* VISTAS PRINCIPALES */}
         {activeNav === 'Inicio' && renderInicio()}
         {activeNav === 'Rutinas' && renderRutinas()}
@@ -1398,14 +1747,17 @@ export default function FitLifeApp() {
             initialHeight={userHeight}
             initialAge={userAge}
             initialGender={userGender}
-            currentComposition={bodyComposition}
+            currentComposition={bodyComposition ?? undefined}
             onSaveComposition={async (newComp) => {
-              setBodyComposition(newComp);
-              setShowCalculatorModal(false);
-              if (currentAccount) {
+              if (!currentAccount) return;
+              try {
                 await updateCurrentUserProfile(currentAccount.id, { bodyComposition: newComp });
+                setBodyComposition(newComp);
+                setShowCalculatorModal(false);
+                showAlert('Composición Actualizada', 'Tus métricas de masa muscular y grasa se guardaron en Supabase.', 'check-circle');
+              } catch (e: unknown) {
+                showAlert('Error', e instanceof Error ? e.message : 'No se pudo guardar en Supabase.', 'alert-circle', '#EF4444');
               }
-              showAlert('Composición Actualizada', 'Tus métricas de masa muscular y grasa han sido guardadas.', 'check-circle');
             }}
             onClose={() => setShowCalculatorModal(false)}
           />
@@ -1465,17 +1817,20 @@ export default function FitLifeApp() {
                 <TouchableOpacity
                   style={[styles.modalBtnPrimary, { backgroundColor: colors.accent }]}
                   onPress={async () => {
-                    setMembershipTier(selectedTierCandidate);
-                    if (currentAccount) {
+                    if (!currentAccount) return;
+                    try {
                       await updateCurrentUserProfile(currentAccount.id, { membershipTier: selectedTierCandidate });
+                      setMembershipTier(selectedTierCandidate);
+                      setShowMembershipModal(false);
+                      showAlert(
+                        'Solicitud de Plan Registrada',
+                        `Has seleccionado el Plan ${selectedTierCandidate} (${MEMBERSHIP_PRICING[selectedTierCandidate].cost}). Por favor pasa a caja a pagar tu ajuste.`,
+                        'cash',
+                        '#A3E635'
+                      );
+                    } catch (e: unknown) {
+                      showAlert('Error', e instanceof Error ? e.message : 'No se pudo actualizar la membresía en Supabase.', 'alert-circle', '#EF4444');
                     }
-                    setShowMembershipModal(false);
-                    showAlert(
-                      'Solicitud de Plan Registrada',
-                      `Has seleccionado el Plan ${selectedTierCandidate} (${MEMBERSHIP_PRICING[selectedTierCandidate].cost}). Por favor pasa a caja a pagar tu ajuste.`,
-                      'cash',
-                      '#A3E635'
-                    );
                   }}>
                   <Text style={{ color: '#0A0E14', fontWeight: '800', flexShrink: 1, textAlign: 'center' }}>Confirmar cambio de plan</Text>
                 </TouchableOpacity>

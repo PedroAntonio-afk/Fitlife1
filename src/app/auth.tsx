@@ -18,6 +18,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { formatMemberSinceDate, loginAccount, registerAccount } from '@/services/storage';
+import { getSupabaseConfigError } from '@/lib/supabase';
 import { FitnessGoal, Gender, MembershipTier, UserProfile } from '@/types/auth';
 import { validatePassword, validateUserName } from '@/utils/security';
 
@@ -233,6 +234,14 @@ export default function AuthScreen() {
                 </Text>
               </TouchableOpacity>
             </View>
+
+            {/* Aviso de configuración de Supabase cuando falta .env */}
+            {getSupabaseConfigError() ? (
+              <View style={[styles.errorBox, { borderColor: '#F59E0B', backgroundColor: 'rgba(245, 158, 11, 0.12)' }]}>
+                <Ionicons name="cloud-offline" size={18} color="#F59E0B" style={{ marginRight: 8 }} />
+                <Text style={[styles.errorText, { color: '#FDE68A' }]}>{getSupabaseConfigError()}</Text>
+              </View>
+            ) : null}
 
             {/* Mensaje de Error */}
             {errorMessage ? (

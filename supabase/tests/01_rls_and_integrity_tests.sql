@@ -1,177 +1,165 @@
 -- ============================================================================
--- FITLIFE / MI GIMNASIO PRO - SCRIPT DE PRUEBAS AUTOMATIZADAS DE SEGURIDAD Y RLS
--- ============================================================================
+-- Pruebas de Integridad, Triggers y Aislamiento RLS (FitLife)
 -- Archivo: supabase/tests/01_rls_and_integrity_tests.sql
--- Propósito: Validar que las restricciones de dominio (CHECK), llaves foráneas (FK),
--- disparadores (TRIGGERS) y políticas de aislamiento RLS se comporten exactamente
--- como lo requiere la especificación del sistema.
 -- ============================================================================
+-- Ejecuta dentro de una transacción con ROLLBACK al final para no dejar basura
+-- ni alterar los datos existentes del proyecto.
 
--- INICIO DE TRANSACCIÓN DE PRUEBA (Se revierte al final para no alterar la BD)
 BEGIN;
 
 DO $$
-BEGIN
-    RAISE NOTICE '=============================================================';
-    RAISE NOTICE 'INICIANDO BATERÍA DE PRUEBAS DE INTEGRIDAD Y SEGURIDAD FITLIFE';
-    RAISE NOTICE '=============================================================';
-END $$;
-
--- ----------------------------------------------------------------------------
--- PRUEBA 1: Restricción CHECK de Peso Válido (30 kg - 350 kg)
--- ----------------------------------------------------------------------------
-DO $$
 DECLARE
-    v_error_caught BOOLEAN := FALSE;
+    v_user1_id UUID := 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    v_user2_id UUID := 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    v_role_after TEXT;
+    v_visible_count INTEGER;
+    v_updated_rows INTEGER;
+    v_custom_meal_id UUID;
+    v_custom_exercise_id UUID;
 BEGIN
+    -- ------------------------------------------------------------------------
+    -- 1. Crear dos usuarios temporales y validar trigger handle_new_user()
+    -- ------------------------------------------------------------------------
+    INSERT INTO auth.users (
+        instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
+        raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+    ) VALUES (
+        '00000000-0000-0000-0000-000000000000',
+        v_user1_id, 'authenticated', 'authenticated',
+        'test_rls_u1@fitlife.local', crypt('TestPass123!', gen_salt('bf')), NOW(),
+        '{"provider":"email","providers":["email"]}'::jsonb,
+        '{"full_name":"Test User 1","age":26,"weight_kg":74,"height_cm":176,"gender":"Hombre","fitness_goal":"Aumentar masa"}'::jsonb,
+        NOW(), NOW()
+    );
+
+    INSERT INTO auth.users (
+        instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
+        raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+    ) VALUES (
+        '00000000-0000-0000-0000-000000000000',
+        v_user2_id, 'authenticated', 'authenticated',
+        'test_rls_u2@fitlife.local', crypt('TestPass123!', gen_salt('bf')), NOW(),
+        '{"provider":"email","providers":["email"]}'::jsonb,
+        '{"full_name":"Test User 2","age":29,"weight_kg":63,"height_cm":165,"gender":"Mujer","fitness_goal":"Adelgazar"}'::jsonb,
+        NOW(), NOW()
+    );
+
+    IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = v_user1_id AND role = 'socio') THEN
+        RAISE EXCEPTION 'FAIL Test 1A: handle_new_user no creó perfil socio para user1';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = v_user2_id AND role = 'socio') THEN
+        RAISE EXCEPTION 'FAIL Test 1B: handle_new_user no creó perfil socio para user2';
+    END IF;
+
+    -- ------------------------------------------------------------------------
+    -- 2. Validar constraints CHECK y UNIQUE (CP-08, CP-09)
+    -- ------------------------------------------------------------------------
     BEGIN
-        INSERT INTO public.body_compositions (
-            user_id, weight_kg, height_cm, bmi, body_fat_percentage, classification
-        ) VALUES (
-            'a1111111-1111-1111-1111-111111111111', 1000.0, 178.0, 315.6, 90.0, 'Error intencional'
-        );
-    EXCEPTION WHEN check_violation THEN
-        v_error_caught := TRUE;
+        INSERT INTO public.daily_water_logs (user_id, log_date, milliliters)
+        VALUES (v_user1_id, CURRENT_DATE, -50);
+        RAISE EXCEPTION 'FAIL Test 2A: Permitió mililitros negativos en daily_water_logs';
+    EXCEPTION
+        WHEN check_violation THEN NULL;
     END;
 
-    IF v_error_caught THEN
-        RAISE NOTICE 'PRUEBA 1 SUPERADA: El sistema rechazó exitosamente un peso absurdo de 1000 kg (CHECK ck_body_compositions_weight).';
-    ELSE
-        RAISE EXCEPTION 'FALLO EN PRUEBA 1: El sistema permitió insertar un peso de 1000 kg.';
-    END IF;
-END $$;
-
--- ----------------------------------------------------------------------------
--- PRUEBA 2: Restricción CHECK de Altura Válida (100 cm - 250 cm)
--- ----------------------------------------------------------------------------
-DO $$
-DECLARE
-    v_error_caught BOOLEAN := FALSE;
-BEGIN
     BEGIN
-        INSERT INTO public.body_compositions (
-            user_id, weight_kg, height_cm, bmi, body_fat_percentage, classification
-        ) VALUES (
-            'a1111111-1111-1111-1111-111111111111', 70.0, 45.0, 345.6, 20.0, 'Error intencional'
-        );
-    EXCEPTION WHEN check_violation THEN
-        v_error_caught := TRUE;
+        INSERT INTO public.workout_logs (user_id, workout_date, days_completed_count, minutes_trained)
+        VALUES (v_user1_id, CURRENT_DATE, 1, 45);
+        INSERT INTO public.workout_logs (user_id, workout_date, days_completed_count, minutes_trained)
+        VALUES (v_user1_id, CURRENT_DATE, 2, 50);
+        RAISE EXCEPTION 'FAIL Test 2B: Permitió duplicar workout_date para el mismo usuario';
+    EXCEPTION
+        WHEN unique_violation THEN NULL;
     END;
 
-    IF v_error_caught THEN
-        RAISE NOTICE 'PRUEBA 2 SUPERADA: El sistema rechazó exitosamente una altura inválida de 45 cm (CHECK ck_body_compositions_height).';
-    ELSE
-        RAISE EXCEPTION 'FALLO EN PRUEBA 2: El sistema permitió insertar una altura de 45 cm.';
-    END IF;
-END $$;
+    -- ------------------------------------------------------------------------
+    -- 3. Simular sesión autenticada de Usuario 1: crear registros privados
+    -- ------------------------------------------------------------------------
+    PERFORM set_config('role', 'authenticated', true);
+    PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
+    PERFORM set_config('request.jwt.claim.sub', v_user1_id::text, true);
 
--- ----------------------------------------------------------------------------
--- PRUEBA 3: Restricción de Dominio en Género (Hombre, Mujer, Otro)
--- ----------------------------------------------------------------------------
-DO $$
-DECLARE
-    v_error_caught BOOLEAN := FALSE;
-BEGIN
+    INSERT INTO public.body_compositions (user_id, muscle_kg, fat_percentage, bmi, focus, logged_date)
+    VALUES (v_user1_id, 34.5, 16.0, 23.9, 'Músculo', CURRENT_DATE);
+
+    INSERT INTO public.exercises (
+        created_by, code, title, target_muscle, sets, reps, rest_seconds,
+        instructions, is_superset, category_gender, category_goal, is_system
+    ) VALUES (
+        v_user1_id, 'CUST-01', 'Curl martillo privado U1', 'Bíceps y braquiorradial',
+        3, '12 reps', 60, 'Mantén codos pegados al torso.', FALSE, 'Todos', 'Aumentar masa', FALSE
+    ) RETURNING id INTO v_custom_exercise_id;
+
+    INSERT INTO public.meals (
+        created_by, title, subtitle, meal_time, meal_category, calories,
+        protein_grams, carbs_grams, fat_grams, ingredients, instructions,
+        is_custom, category_goal
+    ) VALUES (
+        v_user1_id, 'Batido privado U1', 'Receta propia del socio 1', '10:30 AM', 'snack',
+        380, 32, 42, 8, ARRAY['Leche', 'Avena', 'Proteína'], ARRAY['Licuar 30 segundos'],
+        TRUE, 'Aumentar masa'
+    ) RETURNING id INTO v_custom_meal_id;
+
+    -- Test 4: Intentar auto-elevación a admin (el trigger trg_protect_profile_role debe revertirlo o rechazarlo)
     BEGIN
-        UPDATE public.profiles
-        SET gender = 'Alien'
-        WHERE id = 'a1111111-1111-1111-1111-111111111111';
-    EXCEPTION WHEN check_violation THEN
-        v_error_caught := TRUE;
+        UPDATE public.profiles SET role = 'admin' WHERE id = v_user1_id;
+    EXCEPTION
+        WHEN others THEN NULL;
     END;
 
-    IF v_error_caught THEN
-        RAISE NOTICE 'PRUEBA 3 SUPERADA: El sistema rechazó exitosamente un valor no permitido en género (CHECK ck_profiles_gender).';
-    ELSE
-        RAISE EXCEPTION 'FALLO EN PRUEBA 3: El sistema permitió asignar un género no válido.';
+    SELECT role INTO v_role_after FROM public.profiles WHERE id = v_user1_id;
+    IF v_role_after IS DISTINCT FROM 'socio' THEN
+        RAISE EXCEPTION 'FAIL Test 4: El usuario pudo auto-elevar su role a %', v_role_after;
     END IF;
-END $$;
 
--- ----------------------------------------------------------------------------
--- PRUEBA 4: Prevención de Elevación de Privilegios mediante Trigger
--- ----------------------------------------------------------------------------
-DO $$
-DECLARE
-    v_error_caught BOOLEAN := FALSE;
-BEGIN
-    -- Simular contexto de usuario estudiante autenticado
-    PERFORM set_config('request.jwt.claim.sub', 'a1111111-1111-1111-1111-111111111111', TRUE);
-    PERFORM set_config('request.jwt.claim.role', 'authenticated', TRUE);
+    -- ------------------------------------------------------------------------
+    -- 5. Cambiar a sesión autenticada de Usuario 2: verificar aislamiento RLS
+    -- ------------------------------------------------------------------------
+    PERFORM set_config('request.jwt.claim.sub', v_user2_id::text, true);
 
-    BEGIN
-        -- Intentar cambiarse a rol admin
-        UPDATE public.profiles
-        SET role = 'admin'
-        WHERE id = 'a1111111-1111-1111-1111-111111111111';
-    EXCEPTION WHEN OTHERS THEN
-        v_error_caught := TRUE;
-    END;
-
-    IF v_error_caught THEN
-        RAISE NOTICE 'PRUEBA 4 SUPERADA: El trigger trg_protect_profile_role impidió que un usuario se auto-asigne rol admin.';
-    ELSE
-        RAISE EXCEPTION 'FALLO EN PRUEBA 4: El usuario logró auto-ascenderse a admin.';
+    -- U2 no debe ver el perfil, composición, ejercicio privado ni comida privada de U1
+    SELECT COUNT(*) INTO v_visible_count FROM public.profiles WHERE id = v_user1_id;
+    IF v_visible_count <> 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5A: User2 pudo leer profile de User1';
     END IF;
-END $$;
 
--- ----------------------------------------------------------------------------
--- PRUEBA 5: Integridad Referencial ON DELETE RESTRICT en Ejercicios
--- ----------------------------------------------------------------------------
-DO $$
-DECLARE
-    v_error_caught BOOLEAN := FALSE;
-    v_ex_id UUID;
-BEGIN
-    SELECT exercise_id INTO v_ex_id FROM public.workout_exercise_completions LIMIT 1;
-
-    IF v_ex_id IS NOT NULL THEN
-        BEGIN
-            -- Intentar borrar el ejercicio que ya tiene historiales asociados
-            DELETE FROM public.exercises WHERE id = v_ex_id;
-        EXCEPTION WHEN foreign_key_violation THEN
-            v_error_caught := TRUE;
-        END;
-
-        IF v_error_caught THEN
-            RAISE NOTICE 'PRUEBA 5 SUPERADA: ON DELETE RESTRICT protegió el ejercicio referenciado en historiales de entrenamiento.';
-        ELSE
-            RAISE EXCEPTION 'FALLO EN PRUEBA 5: Se eliminó un ejercicio que tenía referencias históricas.';
-        END IF;
-    ELSE
-        RAISE NOTICE 'PRUEBA 5 OMITIDA: No hay ejercicios completados en el lote actual para verificar.';
+    SELECT COUNT(*) INTO v_visible_count FROM public.body_compositions WHERE user_id = v_user1_id;
+    IF v_visible_count <> 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5B: User2 pudo leer body_compositions de User1';
     END IF;
-END $$;
 
--- ----------------------------------------------------------------------------
--- PRUEBA 6: Simulación de Aislamiento RLS en Consultas de Datos Privados
--- ----------------------------------------------------------------------------
-DO $$
-DECLARE
-    v_count INT;
-BEGIN
-    -- Simular que la sesión es del Usuario 1 (Carlos Mendoza)
-    PERFORM set_config('role', 'authenticated', TRUE);
-    PERFORM set_config('request.jwt.claims', '{"sub": "a1111111-1111-1111-1111-111111111111", "role": "authenticated"}', TRUE);
-
-    -- Intentar consultar los registros de hidratación del Usuario 2 (Valeria Silva)
-    SELECT COUNT(*) INTO v_count
-    FROM public.daily_water_logs
-    WHERE user_id = 'b2222222-2222-2222-2222-222222222222';
-
-    IF v_count = 0 THEN
-        RAISE NOTICE 'PRUEBA 6 SUPERADA: La política RLS ocultó completamente los datos privados del Usuario 2 ante el Usuario 1.';
-    ELSE
-        RAISE EXCEPTION 'FALLO EN PRUEBA 6: Fuga de datos privados detectada a través de RLS.';
+    SELECT COUNT(*) INTO v_visible_count FROM public.exercises WHERE id = v_custom_exercise_id;
+    IF v_visible_count <> 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5C: User2 pudo leer ejercicio personalizado de User1';
     END IF;
+
+    SELECT COUNT(*) INTO v_visible_count FROM public.meals WHERE id = v_custom_meal_id;
+    IF v_visible_count <> 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5D: User2 pudo leer comida personalizada de User1';
+    END IF;
+
+    -- U2 SÍ debe ver ejercicios y comidas del catálogo del sistema
+    SELECT COUNT(*) INTO v_visible_count FROM public.exercises WHERE is_system = TRUE;
+    IF v_visible_count = 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5E: User2 no puede leer ejercicios del sistema';
+    END IF;
+
+    SELECT COUNT(*) INTO v_visible_count FROM public.meals WHERE is_custom = FALSE;
+    IF v_visible_count = 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5F: User2 no puede leer comidas base del sistema';
+    END IF;
+
+    -- U2 NO debe poder actualizar el perfil ni los registros de U1
+    UPDATE public.profiles SET full_name = 'Hackeado' WHERE id = v_user1_id;
+    GET DIAGNOSTICS v_updated_rows = ROW_COUNT;
+    IF v_updated_rows <> 0 THEN
+        RAISE EXCEPTION 'FAIL Test 5G: User2 pudo modificar profile de User1';
+    END IF;
+
+    -- Restaurar rol de sesión antes de concluir
+    RESET ROLE;
+
+    RAISE NOTICE 'OK: Todas las pruebas de integridad, triggers y aislamiento RLS pasaron correctamente.';
 END $$;
 
--- FINALIZACIÓN DE PRUEBAS
-DO $$
-BEGIN
-    RAISE NOTICE '=============================================================';
-    RAISE NOTICE 'TODAS LAS PRUEBAS DE SEGURIDAD E INTEGRIDAD CONCLUYERON CON ÉXITO';
-    RAISE NOTICE '=============================================================';
-END $$;
-
--- Revertimos para que la base de datos quede exactamente en su estado original
 ROLLBACK;

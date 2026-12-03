@@ -50,26 +50,68 @@ DECLARE
     meta_name TEXT;
     meta_gender TEXT;
     meta_goal TEXT;
+    meta_membership TEXT;
+    meta_theme TEXT;
+    meta_pronouns TEXT;
     meta_weight NUMERIC(5,2);
     meta_height NUMERIC(5,2);
     meta_age SMALLINT;
 BEGIN
-    -- Extraer metadatos si fueron provistos en el registro de Supabase Auth
-    meta_name := COALESCE(NEW.raw_user_meta_data->>'full_name', 'Socio FitLife');
-    meta_gender := COALESCE(NEW.raw_user_meta_data->>'gender', 'Hombre');
-    meta_goal := COALESCE(NEW.raw_user_meta_data->>'fitness_goal', 'Aumentar masa');
-    
-    meta_weight := COALESCE(NULLIF(NEW.raw_user_meta_data->>'weight_kg', '')::NUMERIC, 75.00);
+    -- Extraer y sanitizar metadatos si fueron provistos en el registro de Supabase Auth
+    meta_name := COALESCE(NULLIF(BTRIM(NEW.raw_user_meta_data->>'full_name'), ''), 'Socio FitLife');
+
+    meta_gender := COALESCE(NULLIF(BTRIM(NEW.raw_user_meta_data->>'gender'), ''), 'Hombre');
+    IF meta_gender NOT IN ('Hombre', 'Mujer', 'Otro') THEN
+        meta_gender := 'Hombre';
+    END IF;
+
+    meta_goal := COALESCE(NULLIF(BTRIM(NEW.raw_user_meta_data->>'fitness_goal'), ''), 'Aumentar masa');
+    IF meta_goal NOT IN ('Aumentar masa', 'Adelgazar', 'Ganar fuerza') THEN
+        meta_goal := 'Aumentar masa';
+    END IF;
+
+    meta_membership := COALESCE(NULLIF(BTRIM(NEW.raw_user_meta_data->>'membership_tier'), ''), 'Básico');
+    IF meta_membership NOT IN ('Básico', 'Intermedio', 'Pro') THEN
+        meta_membership := 'Básico';
+    END IF;
+
+    meta_theme := COALESCE(NULLIF(BTRIM(NEW.raw_user_meta_data->>'theme_preference'), ''), 'dark');
+    IF meta_theme NOT IN ('dark', 'light') THEN
+        meta_theme := 'dark';
+    END IF;
+
+    meta_pronouns := NULLIF(BTRIM(NEW.raw_user_meta_data->>'pronouns'), '');
+    IF meta_pronouns IS NULL THEN
+        meta_pronouns := CASE
+            WHEN meta_gender = 'Mujer' THEN 'Ella'
+            WHEN meta_gender = 'Otro' THEN 'Elle'
+            ELSE 'Él'
+        END;
+    END IF;
+
+    IF COALESCE(NEW.raw_user_meta_data->>'weight_kg', '') ~ '^[0-9]+(\.[0-9]+)?$' THEN
+        meta_weight := (NEW.raw_user_meta_data->>'weight_kg')::NUMERIC(5,2);
+    ELSE
+        meta_weight := 75.00;
+    END IF;
     IF meta_weight < 30.00 OR meta_weight > 350.00 THEN
         meta_weight := 75.00;
     END IF;
 
-    meta_height := COALESCE(NULLIF(NEW.raw_user_meta_data->>'height_cm', '')::NUMERIC, 178.00);
+    IF COALESCE(NEW.raw_user_meta_data->>'height_cm', '') ~ '^[0-9]+(\.[0-9]+)?$' THEN
+        meta_height := (NEW.raw_user_meta_data->>'height_cm')::NUMERIC(5,2);
+    ELSE
+        meta_height := 178.00;
+    END IF;
     IF meta_height < 100.00 OR meta_height > 250.00 THEN
         meta_height := 178.00;
     END IF;
 
-    meta_age := COALESCE(NULLIF(NEW.raw_user_meta_data->>'age', '')::SMALLINT, 28);
+    IF COALESCE(NEW.raw_user_meta_data->>'age', '') ~ '^[0-9]+$' THEN
+        meta_age := (NEW.raw_user_meta_data->>'age')::SMALLINT;
+    ELSE
+        meta_age := 28;
+    END IF;
     IF meta_age < 14 OR meta_age > 99 THEN
         meta_age := 28;
     END IF;
@@ -96,14 +138,15 @@ BEGIN
         meta_weight,
         meta_height,
         meta_gender,
-        CASE WHEN meta_gender = 'Mujer' THEN 'Ella' WHEN meta_gender = 'Otro' THEN 'Elle' ELSE 'Él' END,
+        meta_pronouns,
         meta_goal,
-        'Básico',
+        meta_membership,
         'activo',
         NEW.raw_user_meta_data->>'avatar_url',
-        'dark',
+        meta_theme,
         'socio' -- Siempre inicia como socio, nunca admin
-    );
+    )
+    ON CONFLICT (id) DO NOTHING;
 
     RETURN NEW;
 END;
@@ -128,10 +171,13 @@ AS $$
 BEGIN
     -- Si el rol está cambiando
     IF NEW.role IS DISTINCT FROM OLD.role THEN
-        -- Solo un administrador autenticado puede cambiar roles
-        IF NOT EXISTS (
-            SELECT 1 FROM public.profiles
-            WHERE id = auth.uid() AND role = 'admin'
+        -- Permitir cambios administrativos desde SQL Editor / service_role o por un admin autenticado
+        IF NOT (
+            (auth.uid() IS NULL AND (current_user IN ('postgres', 'supabase_admin') OR auth.role() = 'service_role'))
+            OR EXISTS (
+                SELECT 1 FROM public.profiles
+                WHERE id = auth.uid() AND role = 'admin'
+            )
         ) THEN
             -- Revertir el intento de cambio de rol al valor anterior
             NEW.role := OLD.role;

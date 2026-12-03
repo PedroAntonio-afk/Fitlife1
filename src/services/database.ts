@@ -1,119 +1,83 @@
-/**
- * Capa de Base de Datos SQLite para FitLife
- * Utiliza `expo-sqlite` para almacenamiento relacional seguro y persistente,
- * con sincronización bidireccional y respaldo automático en AsyncStorage.
- */
-
 import * as SQLite from 'expo-sqlite';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
 import { UserAccount } from '@/types/auth';
 
-let dbInstance: SQLite.SQLiteDatabase | null = null;
+const DB_NAME = 'fitlife.db';
 
-/**
- * Inicializa la base de datos SQLite y crea las tablas si no existen.
- */
-export async function initDatabase(): Promise<SQLite.SQLiteDatabase | null> {
-  if (dbInstance) return dbInstance;
-
-  try {
-    const db = await SQLite.openDatabaseAsync('fitlife_gym.db');
-    dbInstance = db;
-
-    // Crear tablas relacionales con integridad referencial
-    await db.execAsync(`
-      PRAGMA journal_mode = WAL;
-
-      CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY NOT NULL,
-        email TEXT UNIQUE NOT NULL,
-        password TEXT NOT NULL,
-        createdAt TEXT NOT NULL,
-        profileJson TEXT NOT NULL,
-        progressJson TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS custom_exercises (
-        id TEXT PRIMARY KEY NOT NULL,
-        userId TEXT NOT NULL,
-        dataJson TEXT NOT NULL,
-        FOREIGN KEY(userId) REFERENCES users(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS custom_meals (
-        id TEXT PRIMARY KEY NOT NULL,
-        userId TEXT NOT NULL,
-        dataJson TEXT NOT NULL,
-        FOREIGN KEY(userId) REFERENCES users(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS weekly_schedules (
-        dateKey TEXT PRIMARY KEY NOT NULL,
-        userId TEXT NOT NULL,
-        dataJson TEXT NOT NULL
-      );
-    `);
-
-    console.log('Base de datos SQLite inicializada correctamente.');
-    return db;
-  } catch (error) {
-    console.warn('Aviso: SQLite no disponible en este entorno o fallback activado. Usando AsyncStorage:', error);
+export async function getDatabase() {
+  if (Platform.OS === 'web') {
     return null;
   }
+  return await SQLite.openDatabaseAsync(DB_NAME);
 }
 
 /**
- * Respalda un usuario en SQLite además de AsyncStorage para máxima durabilidad.
+ * Inicializa la tabla SQLite local usada únicamente como espejo de caché sin conexión
+ * de los datos previamente sincronizados desde Supabase.
  */
-export async function backupUserToSqlite(user: UserAccount): Promise<void> {
+export async function initDatabase(): Promise<void> {
+  if (Platform.OS === 'web') return;
+
   try {
-    const db = await initDatabase();
+    const db = await getDatabase();
     if (!db) return;
 
-    await db.runAsync(
-      `INSERT OR REPLACE INTO users (id, email, password, createdAt, profileJson, progressJson)
-       VALUES (?, ?, ?, ?, ?, ?);`,
-      [
-        user.id,
-        user.email.toLowerCase().trim(),
-        user.password,
-        user.createdAt,
-        JSON.stringify(user.profile),
-        JSON.stringify(user.progress),
-      ]
-    );
-  } catch (error) {
-    console.warn('Error al respaldar usuario en SQLite:', error);
+    await db.execAsync(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS user_sync_cache (
+        id TEXT PRIMARY KEY NOT NULL,
+        email TEXT NOT NULL,
+        profile_json TEXT NOT NULL,
+        progress_json TEXT NOT NULL,
+        synced_at TEXT NOT NULL
+      );
+    `);
+  } catch (err) {
+    console.warn('[FitLife Cache] No se pudo inicializar SQLite offline:', err);
   }
 }
 
 /**
- * Carga usuarios desde SQLite si están disponibles.
+ * Guarda una copia local sin conexión de la cuenta sincronizada desde Supabase.
+ * Nunca se usa como fuente de verdad cuando hay red ni como fallback para datos no sincronizados.
  */
-export async function loadUsersFromSqlite(): Promise<UserAccount[]> {
+export async function backupUserToSqlite(account: UserAccount): Promise<void> {
+  if (Platform.OS === 'web') return;
+
   try {
-    const db = await initDatabase();
-    if (!db) return [];
+    const db = await getDatabase();
+    if (!db) return;
 
-    const rows = await db.getAllAsync<{
-      id: string;
-      email: string;
-      password: string;
-      createdAt: string;
-      profileJson: string;
-      progressJson: string;
-    }>('SELECT * FROM users;');
+    await initDatabase();
 
-    return rows.map((row) => ({
-      id: row.id,
-      email: row.email,
-      password: row.password,
-      createdAt: row.createdAt,
-      profile: JSON.parse(row.profileJson),
-      progress: JSON.parse(row.progressJson),
-    }));
-  } catch (error) {
-    console.warn('Error al leer usuarios de SQLite:', error);
-    return [];
+    await db.runAsync(
+      `INSERT INTO user_sync_cache (id, email, profile_json, progress_json, synced_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         email = excluded.email,
+         profile_json = excluded.profile_json,
+         progress_json = excluded.progress_json,
+         synced_at = excluded.synced_at`,
+      [
+        account.id,
+        account.email,
+        JSON.stringify(account.profile),
+        JSON.stringify(account.progress),
+        new Date().toISOString(),
+      ]
+    );
+  } catch (err) {
+    console.warn('[FitLife Cache] Error guardando copia local:', err);
+  }
+}
+
+export async function clearSqliteUserCache(userId: string): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    const db = await getDatabase();
+    if (!db) return;
+    await db.runAsync('DELETE FROM user_sync_cache WHERE id = ?', [userId]);
+  } catch {
+    // Ignorar errores de limpieza en cache local
   }
 }

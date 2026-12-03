@@ -1,358 +1,620 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { AuthSession, CustomExercise, MealRecipe, UserAccount, UserFitnessProgress, UserProfile } from '@/types/auth';
-import { backupUserToSqlite } from '@/services/database';
+import {
+  formatSupabaseErrorMessage,
+  getSupabaseClient,
+  isSupabaseConfigured,
+  isSupabaseConnectionError,
+  SupabaseConfigurationError,
+} from '@/lib/supabase';
+import { backupUserToSqlite, clearSqliteUserCache } from '@/services/database';
+import {
+  clearUserCaches,
+  createCustomExerciseInSupabase,
+  createCustomMealInSupabase,
+  DataResult,
+  fetchDailyWaterIntake,
+  fetchExercisesForUser,
+  fetchLatestBodyComposition,
+  fetchMealsForUser,
+  fetchWorkoutSummary,
+  getLocalDateISO,
+  logWorkoutSessionForToday,
+  mapRoutineToCustomExercise,
+  readScopedCache,
+  saveBodyCompositionRecord,
+  uploadImageToSupabaseStorage,
+  upsertDailyWaterIntake,
+  writeScopedCache,
+} from '@/services/supabaseData';
+import {
+  CustomExercise,
+  FitnessGoal,
+  Gender,
+  MealRecipe,
+  MembershipTier,
+  ThemeMode,
+  UserAccount,
+  UserFitnessProgress,
+  UserProfile,
+} from '@/types/auth';
+import { calculateBMI } from '@/utils/healthCalculations';
 
-/**
- * Claves centralizadas de AsyncStorage para FitLife
- */
-const STORAGE_KEYS = {
-  USERS_LIST: '@fitlife_users_list',
-  ACTIVE_SESSION: '@fitlife_active_session',
-  CUSTOM_EXERCISES: '@fitlife_custom_exercises',
-};
+interface RawProfileRow {
+  id: string;
+  full_name: string;
+  age: number;
+  weight_kg: number;
+  height_cm: number;
+  gender: string;
+  pronouns: string | null;
+  fitness_goal: string;
+  membership_tier: string;
+  membership_status: string;
+  avatar_url: string | null;
+  theme_preference: string;
+  created_at: string;
+}
 
-/**
- * Estado inicial de progreso de entrenamiento para nuevos usuarios.
- */
-const DEFAULT_INITIAL_PROGRESS: UserFitnessProgress = {
-  daysCompleted: 0,
-  minutesTrained: 0,
-  kcalBurned: 0,
-  waterMilliliters: 0,
-  lastCompletedWorkoutDate: null,
-  completedMeals: {
-    desayuno: false,
-    almuerzo: false,
-    cena: false,
-  },
-};
-
-/**
- * Convierte una fecha (ISO o Date) al formato en español: "mes de año" (ej: "noviembre de 2026").
- */
 export function formatMemberSinceDate(dateInput?: string | Date | null): string {
-  const months = [
-    'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
-    'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
-  ];
-
-  if (!dateInput) {
-    const now = new Date();
-    return `${months[now.getMonth()]} de ${now.getFullYear()}`;
+  const MONTHS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+  const d = dateInput ? new Date(dateInput) : new Date();
+  if (Number.isNaN(d.getTime())) {
+    const fallback = new Date();
+    return `${MONTHS[fallback.getMonth()]} ${fallback.getFullYear()}`;
   }
-
-  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
-  if (isNaN(d.getTime())) {
-    return String(dateInput);
-  }
-
-  return `${months[d.getMonth()]} de ${d.getFullYear()}`;
+  return `${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-/**
- * Obtiene la lista completa de todas las cuentas registradas en este dispositivo.
- */
-export async function getAllUsers(): Promise<UserAccount[]> {
-  try {
-    const raw = await AsyncStorage.getItem(STORAGE_KEYS.USERS_LIST);
-    if (!raw) return [];
-    return JSON.parse(raw) as UserAccount[];
-  } catch (error) {
-    console.error('Error al leer la lista de usuarios de AsyncStorage:', error);
-    return [];
-  }
+function normalizeGender(raw?: string | null): Gender {
+  if (raw === 'Mujer' || raw === 'Otro' || raw === 'Hombre') return raw;
+  return 'Hombre';
 }
 
-/**
- * Guarda la lista de usuarios en AsyncStorage.
- */
-async function saveAllUsers(users: UserAccount[]): Promise<void> {
-  try {
-    await AsyncStorage.setItem(STORAGE_KEYS.USERS_LIST, JSON.stringify(users));
-    // Respaldo en SQLite para durabilidad ante cierres inesperados
-    for (const u of users) {
-      backupUserToSqlite(u).catch(() => {});
-    }
-  } catch (error) {
-    console.error('Error al guardar la lista de usuarios en AsyncStorage:', error);
-    throw new Error('No se pudo guardar la información del usuario');
-  }
+function normalizeGoal(raw?: string | null): FitnessGoal {
+  if (raw === 'Adelgazar' || raw === 'Ganar fuerza' || raw === 'Aumentar masa') return raw;
+  return 'Aumentar masa';
 }
 
-/**
- * Registra un nuevo usuario en AsyncStorage.
- * Valida que el email no esté repetido.
- */
+function normalizeMembership(raw?: string | null): MembershipTier {
+  if (raw === 'Intermedio' || raw === 'Pro' || raw === 'Básico') return raw;
+  return 'Básico';
+}
+
+function normalizeTheme(raw?: string | null): ThemeMode {
+  return raw === 'light' ? 'light' : 'dark';
+}
+
+function parseNumericInput(val: string | number | undefined, fallback: number): number {
+  const num = typeof val === 'number' ? val : Number.parseFloat(String(val ?? ''));
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function mapProfileRowToUserProfile(
+  row: RawProfileRow,
+  userMeta?: Record<string, unknown>
+): UserProfile {
+  const gender = normalizeGender(row.gender);
+  return {
+    name: String(row.full_name || 'Socio FitLife'),
+    age: String(row.age ?? 28),
+    weight: String(row.weight_kg ?? 75),
+    height: String(row.height_cm ?? 178),
+    targetDays: String(userMeta?.target_days || '5'),
+    targetWeeks: String(userMeta?.target_weeks || '4'),
+    avatarUri: row.avatar_url || null,
+    membershipTier: normalizeMembership(row.membership_tier),
+    memberSince: formatMemberSinceDate(row.created_at),
+    gender,
+    pronouns: row.pronouns || (gender === 'Mujer' ? 'Ella' : gender === 'Otro' ? 'Elle' : 'Él'),
+    themeMode: normalizeTheme(row.theme_preference),
+    fitnessGoal: normalizeGoal(row.fitness_goal),
+    bodyComposition: undefined,
+  };
+}
+
+export function defaultEmptyProgress(): UserFitnessProgress {
+  return {
+    daysCompleted: 0,
+    minutesTrained: 0,
+    kcalBurned: 0,
+    waterMilliliters: 0,
+    lastCompletedWorkoutDate: null,
+    completedMeals: {},
+  };
+}
+
+async function buildAccountFromSupabase(userId: string, email: string): Promise<UserAccount> {
+  const supabase = getSupabaseClient();
+  const today = getLocalDateISO();
+
+  const [profileRes, authRes] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select(
+        'id, full_name, age, weight_kg, height_cm, gender, pronouns, fitness_goal, membership_tier, membership_status, avatar_url, theme_preference, created_at'
+      )
+      .eq('id', userId)
+      .maybeSingle(),
+    supabase.auth.getUser(),
+  ]);
+
+  if (profileRes.error) {
+    throw profileRes.error;
+  }
+
+  const userMeta = (authRes.data.user?.user_metadata ?? {}) as Record<string, unknown>;
+  let resolvedRow = profileRes.data as RawProfileRow | null;
+
+  if (!resolvedRow) {
+    const gender = normalizeGender(userMeta.gender as string | undefined);
+    const goal = normalizeGoal(userMeta.fitness_goal as string | undefined);
+    const membership = normalizeMembership(userMeta.membership_tier as string | undefined);
+    const age = Math.min(99, Math.max(14, Math.round(parseNumericInput(userMeta.age as number, 28))));
+    const weight = Math.min(350, Math.max(30, parseNumericInput(userMeta.weight_kg as number, 75)));
+    const height = Math.min(250, Math.max(100, parseNumericInput(userMeta.height_cm as number, 178)));
+
+    const { data: insertedRow, error: insertErr } = await supabase
+      .from('profiles')
+      .upsert(
+        {
+          id: userId,
+          full_name: String(userMeta.full_name || email.split('@')[0] || 'Socio FitLife').slice(0, 120),
+          age,
+          weight_kg: weight,
+          height_cm: height,
+          gender,
+          pronouns: String(
+            userMeta.pronouns || (gender === 'Mujer' ? 'Ella' : gender === 'Otro' ? 'Elle' : 'Él')
+          ),
+          fitness_goal: goal,
+          membership_tier: membership,
+          membership_status: 'activo',
+          avatar_url: (userMeta.avatar_url as string) || null,
+          theme_preference: normalizeTheme(userMeta.theme_preference as string | undefined),
+          role: 'socio',
+        },
+        { onConflict: 'id' }
+      )
+      .select(
+        'id, full_name, age, weight_kg, height_cm, gender, pronouns, fitness_goal, membership_tier, membership_status, avatar_url, theme_preference, created_at'
+      )
+      .single();
+
+    if (insertErr) throw insertErr;
+    resolvedRow = insertedRow as RawProfileRow;
+  }
+
+  const profile = mapProfileRowToUserProfile(resolvedRow, userMeta);
+  const resolvedGender: Gender = profile.gender ?? 'Hombre';
+  const resolvedGoal: FitnessGoal = profile.fitnessGoal ?? 'Aumentar masa';
+
+  const [compRes, waterRes, workoutRes, mealsRes, exercisesRes] = await Promise.all([
+    fetchLatestBodyComposition(userId),
+    fetchDailyWaterIntake(userId, today),
+    fetchWorkoutSummary(userId, today),
+    fetchMealsForUser(userId, resolvedGoal, today),
+    fetchExercisesForUser(userId, resolvedGender, resolvedGoal, today),
+  ]);
+
+  if (compRes.data) {
+    profile.bodyComposition = compRes.data;
+  }
+
+  const progress: UserFitnessProgress = {
+    daysCompleted: workoutRes.data.daysCompleted,
+    minutesTrained: workoutRes.data.minutesToday,
+    kcalBurned: workoutRes.data.totalMinutes * 6,
+    waterMilliliters: waterRes.data,
+    lastCompletedWorkoutDate: workoutRes.data.lastCompletedWorkoutDate,
+    completedMeals: mealsRes.data.consumedByCategory,
+  };
+
+  const account: UserAccount = {
+    id: userId,
+    email,
+    password: '', // Nunca se almacenan contraseñas en cliente usando Supabase Auth
+    createdAt: resolvedRow.created_at,
+    profile,
+    progress,
+    customExercises: exercisesRes.data.filter((ex) => ex.isCustom).map(mapRoutineToCustomExercise),
+    customMeals: mealsRes.data.meals.filter((m) => m.isCustom),
+  };
+
+  await writeScopedCache(userId, 'account_snapshot', account);
+  await backupUserToSqlite(account);
+  return account;
+}
+
 export async function registerAccount(
   email: string,
   password: string,
   profile: UserProfile
 ): Promise<UserAccount> {
-  const normalizedEmail = email.trim().toLowerCase();
-  const users = await getAllUsers();
-
-  const userExists = users.some((u) => u.email.toLowerCase() === normalizedEmail);
-  if (userExists) {
-    throw new Error('Ya existe una cuenta registrada con este correo electrónico.');
+  if (!isSupabaseConfigured()) {
+    throw new SupabaseConfigurationError(
+      'No se puede registrar la cuenta: falta configurar Supabase (.env).'
+    );
   }
 
-  const now = new Date();
-  const createdAtIso = now.toISOString();
-  const memberSinceFormatted = profile.memberSince || formatMemberSinceDate(now);
+  const cleanEmail = email.trim().toLowerCase();
+  const supabase = getSupabaseClient();
 
-  const newAccount: UserAccount = {
-    id: `fit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-    email: normalizedEmail,
-    password: password.trim(),
-    createdAt: createdAtIso,
-    profile: {
-      ...profile,
-      membershipTier: profile.membershipTier || 'Básico',
-      memberSince: memberSinceFormatted,
+  const age = Math.min(99, Math.max(14, Math.round(parseNumericInput(profile.age, 28))));
+  const weightKg = Math.min(350, Math.max(30, parseNumericInput(profile.weight, 75)));
+  const heightCm = Math.min(250, Math.max(100, parseNumericInput(profile.height, 178)));
+  const gender = normalizeGender(profile.gender);
+  const goal = normalizeGoal(profile.fitnessGoal);
+  const membership = normalizeMembership(profile.membershipTier);
+  const themePreference = normalizeTheme(profile.themeMode);
+
+  const { data, error } = await supabase.auth.signUp({
+    email: cleanEmail,
+    password,
+    options: {
+      data: {
+        full_name: profile.name.trim(),
+        age,
+        weight_kg: weightKg,
+        height_cm: heightCm,
+        gender,
+        pronouns: profile.pronouns || (gender === 'Mujer' ? 'Ella' : gender === 'Otro' ? 'Elle' : 'Él'),
+        fitness_goal: goal,
+        membership_tier: membership,
+        target_days: profile.targetDays || '5',
+        target_weeks: profile.targetWeeks || '4',
+        avatar_url: profile.avatarUri && /^https?:\/\//i.test(profile.avatarUri) ? profile.avatarUri : null,
+        theme_preference: themePreference,
+      },
     },
-    progress: DEFAULT_INITIAL_PROGRESS,
-    customExercises: [],
-  };
-
-  users.push(newAccount);
-  await saveAllUsers(users);
-
-  // Iniciar sesión automáticamente tras el registro
-  await setActiveSession({
-    userId: newAccount.id,
-    email: newAccount.email,
-    isLoggedIn: true,
-    lastLogin: new Date().toISOString(),
   });
 
-  return newAccount;
+  if (error) {
+    throw new Error(formatSupabaseErrorMessage(error, 'No se pudo crear la cuenta en Supabase.'));
+  }
+
+  if (!data.user) {
+    throw new Error('Supabase Auth no devolvió el usuario creado.');
+  }
+
+  if (!data.session) {
+    throw new Error(
+      'Cuenta creada en Supabase. Por favor confirma tu correo electrónico para iniciar sesión.'
+    );
+  }
+
+  let uploadedAvatarUrl: string | null = null;
+  if (profile.avatarUri) {
+    try {
+      uploadedAvatarUrl = await uploadImageToSupabaseStorage('avatars', data.user.id, profile.avatarUri);
+    } catch {
+      uploadedAvatarUrl = /^https?:\/\//i.test(profile.avatarUri) ? profile.avatarUri : null;
+    }
+  }
+
+  await supabase
+    .from('profiles')
+    .update({
+      full_name: profile.name.trim().slice(0, 120),
+      age,
+      weight_kg: weightKg,
+      height_cm: heightCm,
+      gender,
+      pronouns: profile.pronouns || (gender === 'Mujer' ? 'Ella' : gender === 'Otro' ? 'Elle' : 'Él'),
+      fitness_goal: goal,
+      membership_tier: membership,
+      avatar_url: uploadedAvatarUrl,
+      theme_preference: themePreference,
+    })
+    .eq('id', data.user.id);
+
+  return await buildAccountFromSupabase(data.user.id, data.user.email || cleanEmail);
 }
 
-/**
- * Valida las credenciales e inicia sesión.
- */
 export async function loginAccount(email: string, password: string): Promise<UserAccount> {
-  const normalizedEmail = email.trim().toLowerCase();
-  const users = await getAllUsers();
-
-  const account = users.find(
-    (u) => u.email.toLowerCase() === normalizedEmail && u.password === password.trim()
-  );
-
-  if (!account) {
-    throw new Error('Correo o contraseña incorrectos. Verifica tus datos.');
+  if (!isSupabaseConfigured()) {
+    throw new SupabaseConfigurationError(
+      'No se puede iniciar sesión: falta configurar Supabase (.env).'
+    );
   }
 
-  // Garantizar que la cuenta tenga fecha de registro dinámica persistida
-  if (!account.profile.memberSince) {
-    account.profile.memberSince = formatMemberSinceDate(account.createdAt);
-    await saveAllUsers(users);
-  }
+  const cleanEmail = email.trim().toLowerCase();
+  const supabase = getSupabaseClient();
 
-  await setActiveSession({
-    userId: account.id,
-    email: account.email,
-    isLoggedIn: true,
-    lastLogin: new Date().toISOString(),
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: cleanEmail,
+    password,
   });
 
-  return account;
+  if (error) {
+    throw new Error(formatSupabaseErrorMessage(error, 'No se pudo iniciar sesión.'));
+  }
+
+  if (!data.user || !data.session) {
+    throw new Error('No se recibió sesión activa de Supabase.');
+  }
+
+  return await buildAccountFromSupabase(data.user.id, data.user.email || cleanEmail);
 }
 
-/**
- * Guarda los datos de la sesión activa actual en AsyncStorage.
- */
-export async function setActiveSession(session: AuthSession): Promise<void> {
+export async function getCurrentUserWithStatus(): Promise<DataResult<UserAccount | null>> {
+  if (!isSupabaseConfigured()) {
+    return {
+      data: null,
+      source: 'error',
+      errorMessage:
+        'Supabase no está configurado en .env. Configura EXPO_PUBLIC_SUPABASE_URL y EXPO_PUBLIC_SUPABASE_ANON_KEY.',
+      isConnectionError: true,
+      syncedAt: null,
+    };
+  }
+
+  let sessionUserId: string | null = null;
+  let sessionEmail = '';
+
   try {
-    await AsyncStorage.setItem(STORAGE_KEYS.ACTIVE_SESSION, JSON.stringify(session));
-  } catch (error) {
-    console.error('Error al guardar la sesión activa:', error);
+    const supabase = getSupabaseClient();
+    const { data, error } = await supabase.auth.getSession();
+    if (error) throw error;
+
+    const session = data.session;
+    if (!session?.user) {
+      return {
+        data: null,
+        source: 'empty',
+        errorMessage: null,
+        isConnectionError: false,
+        syncedAt: null,
+      };
+    }
+
+    sessionUserId = session.user.id;
+    sessionEmail = session.user.email || '';
+
+    const account = await buildAccountFromSupabase(sessionUserId, sessionEmail);
+    return {
+      data: account,
+      source: 'supabase',
+      errorMessage: null,
+      isConnectionError: false,
+      syncedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    const isConnErr = isSupabaseConnectionError(err);
+    if (isConnErr && sessionUserId) {
+      const cached = await readScopedCache<UserAccount>(sessionUserId, 'account_snapshot');
+      if (cached?.data) {
+        return {
+          data: cached.data,
+          source: 'cache',
+          errorMessage: `Modo sin conexión: mostrando copia local sincronizada (${cached.syncedAt.slice(0, 16).replace('T', ' ')}).`,
+          isConnectionError: true,
+          syncedAt: cached.syncedAt,
+        };
+      }
+    }
+
+    return {
+      data: null,
+      source: 'error',
+      errorMessage: formatSupabaseErrorMessage(err),
+      isConnectionError: isConnErr,
+      syncedAt: null,
+    };
   }
 }
 
-/**
- * Obtiene la sesión activa (si existe) para saber si el usuario ya está autenticado al abrir la app.
- */
-export async function getActiveSession(): Promise<AuthSession | null> {
-  try {
-    const raw = await AsyncStorage.getItem(STORAGE_KEYS.ACTIVE_SESSION);
-    if (!raw) return null;
-    return JSON.parse(raw) as AuthSession;
-  } catch (error) {
-    console.error('Error al obtener la sesión activa:', error);
-    return null;
-  }
-}
-
-/**
- * Obtiene la cuenta completa del usuario actualmente logueado.
- */
 export async function getCurrentUser(): Promise<UserAccount | null> {
-  const session = await getActiveSession();
-  if (!session || !session.isLoggedIn) return null;
-
-  const users = await getAllUsers();
-  const currentUser = users.find((u) => u.id === session.userId);
-  if (!currentUser) return null;
-
-  // Si la cuenta registrada previamente no tenía memberSince, lo calculamos de createdAt y guardamos
-  if (!currentUser.profile.memberSince) {
-    currentUser.profile.memberSince = formatMemberSinceDate(currentUser.createdAt);
-    saveAllUsers(users).catch((err) => console.log('Error actualizando memberSince:', err));
-  }
-
-  return currentUser;
+  const result = await getCurrentUserWithStatus();
+  return result.data;
 }
 
-/**
- * Actualiza el perfil antropométrico del usuario activo.
- */
 export async function updateCurrentUserProfile(
   userId: string,
   updatedProfile: Partial<UserProfile>
 ): Promise<UserAccount | null> {
-  const users = await getAllUsers();
-  const userIndex = users.findIndex((u) => u.id === userId);
+  const supabase = getSupabaseClient();
+  const payload: Record<string, unknown> = {};
 
-  if (userIndex === -1) return null;
+  if (updatedProfile.name !== undefined) payload.full_name = updatedProfile.name.trim().slice(0, 120);
+  if (updatedProfile.age !== undefined) {
+    payload.age = Math.min(99, Math.max(14, Math.round(parseNumericInput(updatedProfile.age, 28))));
+  }
+  if (updatedProfile.weight !== undefined) {
+    payload.weight_kg = Math.min(350, Math.max(30, parseNumericInput(updatedProfile.weight, 75)));
+  }
+  if (updatedProfile.height !== undefined) {
+    payload.height_cm = Math.min(250, Math.max(100, parseNumericInput(updatedProfile.height, 178)));
+  }
+  if (updatedProfile.gender !== undefined) payload.gender = normalizeGender(updatedProfile.gender);
+  if (updatedProfile.pronouns !== undefined) payload.pronouns = updatedProfile.pronouns;
+  if (updatedProfile.fitnessGoal !== undefined) payload.fitness_goal = normalizeGoal(updatedProfile.fitnessGoal);
+  if (updatedProfile.membershipTier !== undefined) {
+    payload.membership_tier = normalizeMembership(updatedProfile.membershipTier);
+  }
+  if (updatedProfile.themeMode !== undefined) {
+    payload.theme_preference = normalizeTheme(updatedProfile.themeMode);
+  }
+  if (updatedProfile.avatarUri !== undefined) {
+    if (updatedProfile.avatarUri === null) {
+      payload.avatar_url = null;
+    } else if (!/^https?:\/\//i.test(updatedProfile.avatarUri)) {
+      payload.avatar_url = await uploadImageToSupabaseStorage('avatars', userId, updatedProfile.avatarUri);
+    } else {
+      payload.avatar_url = updatedProfile.avatarUri;
+    }
+  }
 
-  users[userIndex].profile = {
-    ...users[userIndex].profile,
-    ...updatedProfile,
-  };
+  if (Object.keys(payload).length > 0) {
+    const { error } = await supabase.from('profiles').update(payload).eq('id', userId);
+    if (error) {
+      throw new Error(formatSupabaseErrorMessage(error, 'No se pudo actualizar el perfil en Supabase.'));
+    }
+  }
 
-  await saveAllUsers(users);
-  return users[userIndex];
+  if (updatedProfile.targetDays !== undefined || updatedProfile.targetWeeks !== undefined) {
+    await supabase.auth.updateUser({
+      data: {
+        ...(updatedProfile.targetDays !== undefined ? { target_days: updatedProfile.targetDays } : {}),
+        ...(updatedProfile.targetWeeks !== undefined ? { target_weeks: updatedProfile.targetWeeks } : {}),
+      },
+    });
+  }
+
+  if (updatedProfile.bodyComposition) {
+    const { data: currentProfile } = await supabase
+      .from('profiles')
+      .select('weight_kg, height_cm')
+      .eq('id', userId)
+      .maybeSingle();
+
+    const w = parseNumericInput(updatedProfile.weight ?? currentProfile?.weight_kg, 75);
+    const h = parseNumericInput(updatedProfile.height ?? currentProfile?.height_cm, 178);
+    const bmiResult = calculateBMI(w, h);
+    await saveBodyCompositionRecord(userId, updatedProfile.bodyComposition, bmiResult.bmi);
+  }
+
+  const { data: userRes } = await supabase.auth.getUser();
+  return await buildAccountFromSupabase(userId, userRes.user?.email || '');
 }
 
-/**
- * Actualiza el progreso de entrenamiento del usuario activo.
- */
 export async function updateCurrentUserProgress(
   userId: string,
   updatedProgress: Partial<UserFitnessProgress>
 ): Promise<UserAccount | null> {
-  const users = await getAllUsers();
-  const userIndex = users.findIndex((u) => u.id === userId);
+  const supabase = getSupabaseClient();
+  const today = getLocalDateISO();
 
-  if (userIndex === -1) return null;
+  if (updatedProgress.waterMilliliters !== undefined) {
+    await upsertDailyWaterIntake(userId, updatedProgress.waterMilliliters, today);
+  }
 
-  users[userIndex].progress = {
-    ...users[userIndex].progress,
-    ...updatedProgress,
-  };
+  if (updatedProgress.minutesTrained !== undefined && updatedProgress.minutesTrained >= 5) {
+    await logWorkoutSessionForToday(
+      userId,
+      updatedProgress.minutesTrained,
+      updatedProgress.lastCompletedWorkoutDate || today
+    );
+  }
 
-  await saveAllUsers(users);
-  return users[userIndex];
+  const { data: userRes } = await supabase.auth.getUser();
+  return await buildAccountFromSupabase(userId, userRes.user?.email || '');
 }
 
-/**
- * Guarda un ejercicio personalizado en la cuenta del usuario de forma persistente.
- */
 export async function addCustomExercise(
   userId: string,
   exercise: CustomExercise
 ): Promise<CustomExercise[]> {
-  const users = await getAllUsers();
-  const userIndex = users.findIndex((u) => u.id === userId);
+  const account = await getCurrentUser();
+  const gender: Gender = account?.profile.gender ?? 'Hombre';
+  const goal: FitnessGoal = account?.profile.fitnessGoal ?? 'Aumentar masa';
 
-  if (userIndex === -1) return [];
-
-  const existing = users[userIndex].customExercises || [];
-  const updated = [exercise, ...existing];
-  users[userIndex].customExercises = updated;
-
-  await saveAllUsers(users);
-  return updated;
+  await createCustomExerciseInSupabase(userId, gender, goal, exercise);
+  const refreshed = await fetchExercisesForUser(userId, gender, goal);
+  return refreshed.data.filter((ex) => ex.isCustom).map(mapRoutineToCustomExercise);
 }
 
-/**
- * Obtiene los ejercicios personalizados guardados por el usuario.
- */
 export async function getCustomExercises(userId: string): Promise<CustomExercise[]> {
-  const users = await getAllUsers();
-  const user = users.find((u) => u.id === userId);
-  return user?.customExercises || [];
+  const account = await getCurrentUser();
+  const gender: Gender = account?.profile.gender ?? 'Hombre';
+  const goal: FitnessGoal = account?.profile.fitnessGoal ?? 'Aumentar masa';
+  const res = await fetchExercisesForUser(userId, gender, goal);
+  return res.data.filter((ex) => ex.isCustom).map(mapRoutineToCustomExercise);
 }
 
-/**
- * Guarda una comida/receta personalizada en la cuenta del usuario de forma persistente.
- */
 export async function addCustomMeal(
   userId: string,
   meal: MealRecipe
 ): Promise<MealRecipe[]> {
-  const users = await getAllUsers();
-  const userIndex = users.findIndex((u) => u.id === userId);
+  const account = await getCurrentUser();
+  const goal: FitnessGoal = account?.profile.fitnessGoal ?? 'Aumentar masa';
 
-  if (userIndex === -1) return [];
-
-  const existing = users[userIndex].customMeals || [];
-  const updated = [meal, ...existing];
-  users[userIndex].customMeals = updated;
-
-  await saveAllUsers(users);
-  return updated;
+  await createCustomMealInSupabase(userId, goal, meal);
+  const refreshed = await fetchMealsForUser(userId, goal);
+  return refreshed.data.meals.filter((m) => m.isCustom);
 }
 
-/**
- * Obtiene las comidas/recetas personalizadas guardadas por el usuario.
- */
 export async function getCustomMeals(userId: string): Promise<MealRecipe[]> {
-  const users = await getAllUsers();
-  const user = users.find((u) => u.id === userId);
-  return user?.customMeals || [];
+  const account = await getCurrentUser();
+  const goal: FitnessGoal = account?.profile.fitnessGoal ?? 'Aumentar masa';
+  const res = await fetchMealsForUser(userId, goal);
+  return res.data.meals.filter((m) => m.isCustom);
 }
 
-/**
- * Actualiza la contraseña de la cuenta activa previa validación de la actual.
- */
 export async function updateUserPassword(
-  userId: string,
+  _userId: string,
   currentPass: string,
   newPass: string
 ): Promise<{ success: boolean; message: string }> {
+  if (!isSupabaseConfigured()) {
+    return {
+      success: false,
+      message: 'Supabase no está configurado en este entorno (.env).',
+    };
+  }
+
+  if (!newPass || newPass.trim().length < 6) {
+    return {
+      success: false,
+      message: 'La nueva contraseña debe tener al menos 6 caracteres.',
+    };
+  }
+
   try {
-    const users = await getAllUsers();
-    const userIndex = users.findIndex((u) => u.id === userId);
-
-    if (userIndex === -1) {
-      return { success: false, message: 'Usuario no encontrado.' };
+    const supabase = getSupabaseClient();
+    const { data: userRes, error: userErr } = await supabase.auth.getUser();
+    if (userErr || !userRes.user?.email) {
+      return {
+        success: false,
+        message: 'Tu sesión expiró. Inicia sesión nuevamente antes de cambiar la contraseña.',
+      };
     }
 
-    if (users[userIndex].password !== currentPass.trim()) {
-      return { success: false, message: 'La contraseña actual no es correcta.' };
+    const { error: verifyErr } = await supabase.auth.signInWithPassword({
+      email: userRes.user.email,
+      password: currentPass,
+    });
+
+    if (verifyErr) {
+      return {
+        success: false,
+        message: 'La contraseña actual no es correcta.',
+      };
     }
 
-    users[userIndex].password = newPass.trim();
-    await saveAllUsers(users);
-    return { success: true, message: 'Contraseña actualizada con éxito.' };
-  } catch (error) {
-    console.error('Error al actualizar la contraseña:', error);
-    return { success: false, message: 'No se pudo actualizar la contraseña.' };
+    const { error: updateErr } = await supabase.auth.updateUser({
+      password: newPass.trim(),
+    });
+
+    if (updateErr) {
+      return {
+        success: false,
+        message: formatSupabaseErrorMessage(updateErr, 'No se pudo actualizar la contraseña.'),
+      };
+    }
+
+    return {
+      success: true,
+      message: 'Contraseña actualizada correctamente en Supabase Auth.',
+    };
+  } catch (err) {
+    return {
+      success: false,
+      message: formatSupabaseErrorMessage(err, 'Error al conectar con Supabase Auth.'),
+    };
   }
 }
 
-/**
- * Cierra la sesión activa en el dispositivo.
- */
 export async function logoutAccount(): Promise<void> {
+  if (!isSupabaseConfigured()) return;
   try {
-    await AsyncStorage.removeItem(STORAGE_KEYS.ACTIVE_SESSION);
-  } catch (error) {
-    console.error('Error al cerrar sesión:', error);
-  }
-}
-
-/**
- * Limpia todo el almacenamiento de la app (útil para pruebas o reinicio total).
- */
-export async function clearAllGymStorage(): Promise<void> {
-  try {
-    await AsyncStorage.removeItem(STORAGE_KEYS.USERS_LIST);
-    await AsyncStorage.removeItem(STORAGE_KEYS.ACTIVE_SESSION);
-    await AsyncStorage.removeItem(STORAGE_KEYS.CUSTOM_EXERCISES);
-  } catch (error) {
-    console.error('Error al limpiar el almacenamiento de la app:', error);
+    const supabase = getSupabaseClient();
+    const { data } = await supabase.auth.getUser();
+    const userId = data.user?.id;
+    await supabase.auth.signOut();
+    if (userId) {
+      await clearUserCaches(userId);
+      await clearSqliteUserCache(userId);
+    }
+  } catch (err) {
+    console.warn('[FitLife Auth] Error cerrando sesión en Supabase:', err);
   }
 }

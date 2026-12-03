@@ -18,7 +18,7 @@ interface MuscleFatCalculatorProps {
   initialHeight: string;
   initialAge: string;
   initialGender: Gender;
-  currentComposition: BodyComposition;
+  currentComposition?: BodyComposition | null;
   onSaveComposition: (updatedComp: BodyComposition) => void;
   onClose: () => void;
 }
@@ -37,7 +37,7 @@ export const MuscleFatCalculator: React.FC<MuscleFatCalculatorProps> = ({
   const [ageInput, setAgeInput] = useState(initialAge || '28');
   const [genderInput, setGenderInput] = useState<Gender>(initialGender || 'Hombre');
   const [focusInput, setFocusInput] = useState<'Músculo' | 'Grasa' | 'Recomposición'>(
-    currentComposition.focus || 'Músculo'
+    currentComposition?.focus || 'Músculo'
   );
 
   // Cálculos reactivos en tiempo real
